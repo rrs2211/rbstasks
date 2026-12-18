@@ -10595,7 +10595,7 @@ function taskDetailHTML(data){
   const checklist=Array.isArray(t.checklist)?t.checklist:[];
   const clDone=checklist.filter(c=>c.done).length;
   const cert=getCert(id, true); // strict: only show cert if explicitly linked to this task
-  const isAdminOrMgr=currentUser.role==='superadmin'||currentUser.role==='manager';
+  const isAdminOrMgr=currentUser.role==='superadmin'||currentUser.role==='admin'||currentUser.role==='manager';
   const udinLocked=cert&&cert.udin&&validateUDIN(cert.udin)&&!isAdminOrMgr; // employees cannot edit tasks with valid UDIN
   const changeLog=Array.isArray(t.changeLog)?t.changeLog:[];  return `${mHdr(t.title)}
   <!-- Status chips -->
@@ -11000,9 +11000,17 @@ async function saveTaskDates(id){
   toast('Dates saved ✓');
   if(newDue&&newDue!==t.dueDate) emailOnDueDateChange(t,t.dueDate,newDue).catch(function(){});
 }
+// Assignees can only be removed by Admin, Super Admin or Manager
+function canRemoveAssignees(){const r=currentUser&&currentUser.role;return r==='superadmin'||r==='admin'||r==='manager';}
+// Safe guard for any code path that writes a new assignee list: non-privileged users may only ADD, never remove
+function safeAssigneeList(existing,proposed){
+  if(canRemoveAssignees())return proposed;
+  return [...new Set([...(existing||[]),...(proposed||[])])];
+}
+if(typeof emailOnAssigneeChange!=='function'){window.emailOnAssigneeChange=async function(){};}
 async function saveTaskAssignees(id){
   const t=TASKS.find(x=>x.id===id);if(!t)return;
-  if(currentUser.role==='employee'){toast('Only managers/admins can reassign');return;}
+  if(!canRemoveAssignees()){toast('Only Admin, Super Admin or Manager can change assignees');return;}
   const cbs=[...document.querySelectorAll('.edit-assignee-cb:checked')];
   if(!cbs.length){toast('Select at least one assignee');return;}
   const newAssignees=cbs.map(el=>el.value);
@@ -11014,9 +11022,9 @@ async function saveTaskAssignees(id){
     showDesktopNotif('📋 '+t.title,'Assigned to you',id);
   });
   logChange(id,'reassigned','Assignees updated');toast('Assignees saved ✓');
-  var _oa2=t.assignees?[...t.assignees]:(t.assigneeId?[t.assigneeId]:[]);
+  var _oa2=oldAssignees;
   var _added2=newAssignees.filter(function(id){return !_oa2.includes(id);});
-  var _removed2=_oa2.filter(function(id){return !_newA.includes(id);});
+  var _removed2=_oa2.filter(function(id){return !newAssignees.includes(id);});
   if(_added2.length||_removed2.length) emailOnAssigneeChange(t,_added2,_removed2).catch(function(){});
 }
 async function saveTaskUDINOverride(id){

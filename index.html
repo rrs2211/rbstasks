@@ -2557,6 +2557,7 @@ function homePage(){
   const modules=[
     {id:'dashboard',label:'Dashboard',icon:'🏠',desc:'Overview, due today, dept view',color:'var(--accent)'},
     {id:'tasks',label:'Tasks',icon:'✅',desc:'All tasks, filters, bulk actions',color:'var(--blue)'},
+    {id:'myday',label:'My Day',icon:'⏱',desc:'Log today\'s time in a few taps',color:'var(--accent)'},
     {id:'drill',label:'Explorer',icon:'🔭',desc:'Drill down by dept and sub-dept',color:'var(--purple)'},
     {id:'clients',label:'Clients',icon:'👥',desc:'Client-wise task summary',color:'var(--teal)'},
     {id:'certs',label:'Certificates',icon:'📋',desc:'Certificate register and UDIN',color:'var(--amber)'},
@@ -4990,66 +4991,190 @@ async function saveBulkDateExtension(){
 }
 
 
-// ─── Quick Time Entry Tab ────────────────────────────────────────────────
+// ─── My Day (chip-based time entry) ─────────────────────────────────────
+// Lists the user's tasks for the day (touched today first), lets them tap
+// duration chips (taps add up), then save everything in one go.
+const MD_CHIPS=[[900,'15m'],[1800,'30m'],[3600,'1h'],[7200,'2h']];
+function mdIsoDay(ts){try{return new Date(ts).toISOString().slice(0,10);}catch(e){return '';}}
+function mdTouchedToday(t,day){
+  const me=currentUser.id;
+  if(TIME_ENTRIES.some(function(e){return e.taskId===t.id&&e.userId===me&&e.date===day;}))return true;
+  if(activeTimer&&activeTimer.taskId===t.id&&day===today())return true;
+  if(Array.isArray(t.changeLog)&&t.changeLog.some(function(l){return l&&l.userId===me&&mdIsoDay(l.ts)===day;}))return true;
+  const cm=COMMENTS&&COMMENTS[t.id];
+  if(cm&&Object.values(cm).some(function(c){return c&&c.userId===me&&mdIsoDay(c.ts)===day;}))return true;
+  return false;
+}
 function quickTimeTab(){
   if(!window._qtDate) window._qtDate=today();
   const selDate=window._qtDate;
-  if(!window._qtSearch) window._qtSearch='';
-  // Total logged today
-  const dayTotal=TIME_ENTRIES.filter(function(e){return e.userId===currentUser.id&&e.date===selDate;}).reduce(function(a,e){return a+(e.seconds||0);},0);
-  // My assigned tasks (not terminal)
-  var myTasks2=TASKS.filter(function(t){
-    return !isTaskTerminal(t)&&taskAssignees(t).some(function(a){return a.id===currentUser.id;});
+  if(window._qtSearch==null) window._qtSearch='';
+  if(!window._mdSel) window._mdSel={};
+  if(!window._mdNotes) window._mdNotes={};
+  const me=currentUser.id;
+  const dayTotal=TIME_ENTRIES.filter(function(e){return e.userId===me&&e.date===selDate;}).reduce(function(a,e){return a+(e.seconds||0);},0);
+  // Candidate tasks: my open tasks + anything I touched on this day (even if closed or not assigned)
+  const seen={};const list=[];
+  TASKS.forEach(function(t){
+    const mine=taskAssignees(t).some(function(a){return a.id===me;});
+    const touched=mdTouchedToday(t,selDate);
+    if((mine&&!isTaskTerminal(t))||touched){if(!seen[t.id]){seen[t.id]=1;list.push({t:t,touched:touched});}}
   });
+  let rows=list;
   if(window._qtSearch){
-    var q=window._qtSearch.toLowerCase();
-    myTasks2=myTasks2.filter(function(t){
-      return (t.title||'').toLowerCase().includes(q)||(getClient(t.clientId)?.name||'').toLowerCase().includes(q);
-    });
+    const q=window._qtSearch.toLowerCase();
+    rows=rows.filter(function(r){return (r.t.title||'').toLowerCase().includes(q)||(getClient(r.t.clientId)?.name||'').toLowerCase().includes(q);});
   }
-  myTasks2.sort(function(a,b){
-    // Tasks with entries today first, then by due date
-    const ae=TIME_ENTRIES.some(function(e){return e.taskId===a.id&&e.date===selDate;})?0:1;
-    const be=TIME_ENTRIES.some(function(e){return e.taskId===b.id&&e.date===selDate;})?0:1;
-    if(ae!==be) return ae-be;
-    return (a.dueDate||'').localeCompare(b.dueDate||'');
+  rows.sort(function(a,b){
+    if(a.touched!==b.touched) return a.touched?-1:1;
+    return (a.t.dueDate||'9999').localeCompare(b.t.dueDate||'9999');
   });
-
-  var taskCards=myTasks2.map(function(t){
-    var todayEntries=TIME_ENTRIES.filter(function(e){return e.taskId===t.id&&e.userId===currentUser.id&&e.date===selDate;});
-    var totalSec=todayEntries.reduce(function(a,e){return a+(e.seconds||0);},0);
-    var client=getClient(t.clientId);
-    var inputId='qt-h-'+t.id;
-    var minId='qt-m-'+t.id;
-    var noteId='qt-n-'+t.id;
-    return '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:var(--r2);padding:10px 12px;margin-bottom:8px;border-left:3px solid '+statusColor(t.status)+'">'  
-      +'<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;margin-bottom:8px">'
+  const touchedRows=rows.filter(function(r){return r.touched;});
+  const otherRows=rows.filter(function(r){return !r.touched;});
+  function card(t){
+    const logged=TIME_ENTRIES.filter(function(e){return e.taskId===t.id&&e.userId===me&&e.date===selDate;}).reduce(function(a,e){return a+(e.seconds||0);},0);
+    const client=getClient(t.clientId);
+    const sel=window._mdSel[t.id]||0;
+    const note=window._mdNotes[t.id]||'';
+    const chips=MD_CHIPS.map(function(c){
+      return '<button class="md-chip" onclick="mdAddChip(\''+t.id+'\','+c[0]+')">+'+c[1]+'</button>';
+    }).join('');
+    return '<div class="md-card" style="border-left:3px solid '+statusColor(t.status)+'">'
+      +'<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:8px">'
       +'<div style="flex:1;min-width:0">'
-      +'<div style="font-size:12px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+escHtml(t.title)+'</div>'
-      +'<div style="font-size:10px;color:var(--text3);margin-top:2px">'+(client?escHtml(client.name)+' · ':'')+getDept(t.deptId)?.name+'</div>'
+      +'<div style="font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+escHtml(t.title)+'</div>'
+      +'<div style="font-size:10px;color:var(--text3);margin-top:2px">'+(client?escHtml(client.name)+' · ':'')+escHtml(getDept(t.deptId)?.name||'')+' · '+escHtml(t.status||'')+'</div>'
       +'</div>'
-      +(totalSec?'<span style="font-family:var(--mono);font-size:12px;color:var(--accent);font-weight:600">'+fmtSec(totalSec)+' today</span>':'')
+      +(logged?'<span style="font-family:var(--mono);font-size:11px;color:var(--text3);white-space:nowrap">'+fmtSec(logged)+' logged</span>':'')
       +'</div>'
-      +'<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
-      +'<input type="number" id="'+inputId+'" min="0" max="23" placeholder="h" style="width:52px;height:30px;font-size:13px;text-align:center;border:1px solid var(--border);border-radius:var(--r);background:var(--bg3);color:var(--text);padding:0 4px"/>'
-      +'<span style="color:var(--text3);font-size:12px">h</span>'
-      +'<input type="number" id="'+minId+'" min="0" max="59" placeholder="m" style="width:52px;height:30px;font-size:13px;text-align:center;border:1px solid var(--border);border-radius:var(--r);background:var(--bg3);color:var(--text);padding:0 4px"/>'
-      +'<span style="color:var(--text3);font-size:12px">m</span>'
-      +'<input type="text" id="'+noteId+'" placeholder="Note (optional)" style="flex:1;min-width:80px;height:30px;font-size:11px;border:1px solid var(--border);border-radius:var(--r);background:var(--bg3);color:var(--text);padding:0 8px"/>'
-      +'<button onclick="quickLogTime(\''+t.id+'\',\''+inputId+'\',\''+minId+'\',\''+noteId+'\')" style="height:30px;padding:0 12px;background:var(--accent);color:#000;border:none;border-radius:var(--r);font-size:12px;font-weight:600;cursor:pointer">+ Log</button>'
+      +'<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'+chips
+      +'<span id="md-sel-'+t.id+'" class="md-sel'+(sel?' on':'')+'">'+(sel?fmtSec(sel):'—')+'</span>'
+      +'<button class="md-clear" id="md-clr-'+t.id+'" style="'+(sel?'':'display:none')+'" onclick="mdClear(\''+t.id+'\')" title="Clear">×</button>'
       +'</div>'
-      +(todayEntries.length?'<div style="margin-top:6px;font-size:10px;color:var(--text3)">'+todayEntries.map(function(e){return fmtSec(e.seconds||0)+(e.note?' — '+escHtml(e.note):'');}).join(' · ')+'</div>':'')
+      +'<input type="text" class="md-note" placeholder="Note (optional)" value="'+escHtml(note)+'" oninput="window._mdNotes[\''+t.id+'\']=this.value"/>'
       +'</div>';
-  }).join('');
-
-  return '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px">'
-    +'<div style="font-size:14px;font-weight:700">Quick Time Entry</div>'
-    +'<input type="date" class="form-input" value="'+selDate+'" style="width:150px;height:32px;font-size:12px;padding:0 8px" onchange="window._qtDate=this.value;render()"/>'
+  }
+  const pendingTotal=Object.values(window._mdSel).reduce(function(a,s){return a+(s||0);},0);
+  const pendingCount=Object.values(window._mdSel).filter(function(s){return s>0;}).length;
+  return '<style>'
+    +'.md-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--r2);padding:10px 12px;margin-bottom:8px}'
+    +'.md-chip{height:32px;min-width:52px;padding:0 10px;border:1px solid var(--border);border-radius:16px;background:var(--bg3);color:var(--text);font-size:12px;font-weight:600;cursor:pointer}'
+    +'.md-chip:active{transform:scale(.95);background:var(--accent);color:#000}'
+    +'.md-sel{font-family:var(--mono);font-size:13px;font-weight:700;color:var(--text3);margin-left:4px;min-width:56px}'
+    +'.md-sel.on{color:var(--accent)}'
+    +'.md-clear{height:26px;width:26px;border:none;border-radius:50%;background:var(--bg3);color:var(--text3);cursor:pointer;font-size:15px;line-height:1}'
+    +'.md-note{width:100%;margin-top:8px;height:30px;font-size:11px;border:1px solid var(--border);border-radius:var(--r);background:var(--bg3);color:var(--text);padding:0 8px;box-sizing:border-box}'
+    +'.md-sec{font-size:11px;font-weight:700;color:var(--text3);text-transform:uppercase;letter-spacing:.05em;margin:14px 0 8px}'
+    +'.md-bar{position:sticky;bottom:calc(var(--nav-h,0px) + 8px);z-index:20;display:flex;align-items:center;gap:10px;background:var(--bg2);border:1px solid var(--accent);border-radius:var(--r2);padding:10px 12px;margin-top:12px;box-shadow:0 4px 16px var(--shadow)}'
+    +'</style>'
+    +'<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px">'
+    +'<div style="font-size:14px;font-weight:700">My Day</div>'
+    +'<input type="date" class="form-input" value="'+selDate+'" max="'+today()+'" style="width:150px;height:32px;font-size:12px;padding:0 8px" onchange="window._qtDate=this.value;window._mdSel={};window._mdNotes={};render()"/>'
     +'<div style="font-size:20px;font-weight:700;font-family:var(--mono);color:var(--accent)">'+fmtSec(dayTotal)+'</div>'
-    +'<div style="font-size:11px;color:var(--text3)">logged today</div>'
+    +'<div style="font-size:11px;color:var(--text3)">logged '+(selDate===today()?'today':'on this day')+'</div>'
     +'</div>'
-    +'<input class="form-input" placeholder="🔍 Search tasks…" value="'+(window._qtSearch||'')+'" oninput="window._qtSearch=this.value;render()" style="margin-bottom:12px;width:100%"/>'
-    +(myTasks2.length?taskCards:'<div style="text-align:center;padding:3rem;color:var(--text3)">No active tasks assigned to you'+(window._qtSearch?' matching your search':'')+'</div>');
+    +'<div style="font-size:11px;color:var(--text3);margin-bottom:10px">Tap chips to add time (taps add up: 1h + 30m = 1h 30m), then save all at once.</div>'
+    +'<input class="form-input" placeholder="🔍 Search tasks…" value="'+escHtml(window._qtSearch||'')+'" oninput="window._qtSearch=this.value;clearTimeout(window._mdSrchT);window._mdSrchT=setTimeout(render,350)" style="margin-bottom:4px;width:100%"/>'
+    +(touchedRows.length?'<div class="md-sec">Worked on '+(selDate===today()?'today':'this day')+' ('+touchedRows.length+')</div>'+touchedRows.map(function(r){return card(r.t);}).join(''):'')
+    +(otherRows.length?'<div class="md-sec">My other open tasks ('+otherRows.length+')</div>'+otherRows.map(function(r){return card(r.t);}).join(''):'')
+    +(!rows.length?'<div style="text-align:center;padding:3rem;color:var(--text3)">No tasks'+(window._qtSearch?' matching your search':' for this day')+'</div>':'')
+    +'<div class="md-bar"><div style="flex:1"><div style="font-size:11px;color:var(--text3)">To save</div>'
+    +'<div id="md-total" style="font-family:var(--mono);font-size:16px;font-weight:700;color:var(--accent)">'+(pendingTotal?fmtSec(pendingTotal)+' · '+pendingCount+' task'+(pendingCount>1?'s':''):'—')+'</div></div>'
+    +'<button class="btn btn-primary" id="md-save" '+(pendingTotal?'':'disabled')+' onclick="mdSaveAll()">Save all</button></div>';
+}
+function mdRefreshBar(){
+  const sel=window._mdSel||{};
+  const tot=Object.values(sel).reduce(function(a,s){return a+(s||0);},0);
+  const cnt=Object.values(sel).filter(function(s){return s>0;}).length;
+  const el=document.getElementById('md-total');if(el)el.textContent=tot?fmtSec(tot)+' · '+cnt+' task'+(cnt>1?'s':''):'—';
+  const b=document.getElementById('md-save');if(b)b.disabled=!tot;
+}
+function mdAddChip(taskId,sec){
+  if(!window._mdSel)window._mdSel={};
+  const next=(window._mdSel[taskId]||0)+sec;
+  if(next>12*3600){toast('Max 12h per task per entry');return;}
+  window._mdSel[taskId]=next;
+  const s=document.getElementById('md-sel-'+taskId);if(s){s.textContent=fmtSec(next);s.classList.add('on');}
+  const c=document.getElementById('md-clr-'+taskId);if(c)c.style.display='';
+  mdRefreshBar();
+}
+function mdClear(taskId){
+  if(window._mdSel)delete window._mdSel[taskId];
+  const s=document.getElementById('md-sel-'+taskId);if(s){s.textContent='—';s.classList.remove('on');}
+  const c=document.getElementById('md-clr-'+taskId);if(c)c.style.display='none';
+  mdRefreshBar();
+}
+// Shared: writes one time entry with the same gates as Quick Entry. Returns seconds saved (0 if blocked).
+async function logTimeEntryFor(taskId,seconds,note,date){
+  if(!(seconds>0))return 0;
+  const bGate=checkBudgetGate(taskId,seconds);
+  if(bGate?.blocked){toast('⛔ '+bGate.reason,4000);return 0;}
+  const gateMsg=checkTimePendingGate(taskId);
+  if(gateMsg){toast(gateMsg,5000);return 0;}
+  const eid=uid();
+  await fbSet('time_entries/'+eid,{id:eid,taskId,userId:currentUser.id,date:date||today(),seconds,note:note||''});
+  const t=TASKS.find(x=>x.id===taskId);
+  if(t){await fbUpd('tasks/'+taskId,{seconds:(t.seconds||0)+seconds});t.seconds=(t.seconds||0)+seconds;}
+  return seconds;
+}
+async function mdSaveAll(){
+  const sel=window._mdSel||{};const ids=Object.keys(sel).filter(function(k){return sel[k]>0;});
+  if(!ids.length)return;
+  const b=document.getElementById('md-save');if(b){b.disabled=true;b.textContent='Saving…';}
+  const date=window._qtDate||today();
+  let saved=0,ok=0,failed=0;
+  for(const id of ids){
+    const s=await logTimeEntryFor(id,sel[id],(window._mdNotes||{})[id]||'',date);
+    if(s>0){saved+=s;ok++;delete sel[id];delete window._mdNotes[id];}else failed++;
+  }
+  toast(ok?('✓ '+fmtSec(saved)+' logged on '+ok+' task'+(ok>1?'s':'')+(failed?' · '+failed+' blocked':'')):'Nothing saved',3500);
+  render();
+}
+function myDayPage(){
+  return '<div class="page-header"><div class="page-title">My Day</div></div>'+quickTimeTab();
+}
+
+// ─── Log-time prompt on status change ───────────────────────────────────
+// Resolves to: seconds chosen (>0), 0 for "Skip", or null for "Cancel".
+function askTimeOnStatusChange(t,fromStatus,toStatus,mustLog){
+  return new Promise(function(resolve){
+    let sel=0;
+    const ov=document.createElement('div');
+    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:100000;display:flex;align-items:center;justify-content:center;padding:16px';
+    const chips=[[900,'15m'],[1800,'30m'],[2700,'45m'],[3600,'1h'],[5400,'1h 30m'],[7200,'2h'],[10800,'3h']];
+    ov.innerHTML='<div style="background:var(--bg2);border:1px solid var(--border);border-radius:var(--r2);padding:16px;width:100%;max-width:380px;box-shadow:0 8px 32px rgba(0,0,0,.4)">'
+      +'<div style="font-size:14px;font-weight:700;margin-bottom:4px">Time spent today?</div>'
+      +'<div style="font-size:11px;color:var(--text3);margin-bottom:12px">'+escHtml(t.title)+'<br>'+escHtml(fromStatus||'')+' → <b style="color:var(--text)">'+escHtml(toStatus)+'</b></div>'
+      +(mustLog?'<div style="font-size:11px;color:var(--amber);margin-bottom:10px">⚠ No time logged on this task yet — log time to sign off.</div>':'')
+      +'<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px">'
+      +chips.map(function(c){return '<button data-s="'+c[0]+'" class="tsc-chip" style="height:34px;padding:0 12px;border:1px solid var(--border);border-radius:17px;background:var(--bg3);color:var(--text);font-size:12px;font-weight:600;cursor:pointer">'+c[1]+'</button>';}).join('')
+      +'</div>'
+      +'<div style="display:flex;align-items:center;gap:6px;margin-bottom:12px"><span style="font-size:11px;color:var(--text3)">or</span>'
+      +'<input id="tsc-h" type="number" min="0" max="12" placeholder="h" style="width:52px;height:30px;text-align:center;border:1px solid var(--border);border-radius:var(--r);background:var(--bg3);color:var(--text)"/><span style="font-size:11px;color:var(--text3)">h</span>'
+      +'<input id="tsc-m" type="number" min="0" max="59" step="5" placeholder="m" style="width:52px;height:30px;text-align:center;border:1px solid var(--border);border-radius:var(--r);background:var(--bg3);color:var(--text)"/><span style="font-size:11px;color:var(--text3)">m</span></div>'
+      +'<input id="tsc-n" type="text" placeholder="Note (optional)" style="width:100%;box-sizing:border-box;height:30px;font-size:11px;border:1px solid var(--border);border-radius:var(--r);background:var(--bg3);color:var(--text);padding:0 8px;margin-bottom:12px"/>'
+      +'<div style="display:flex;gap:8px">'
+      +'<button id="tsc-cancel" class="btn btn-ghost btn-sm">Cancel</button>'
+      +'<div style="flex:1"></div>'
+      +(mustLog?'':'<button id="tsc-skip" class="btn btn-ghost btn-sm">Skip</button>')
+      +'<button id="tsc-ok" class="btn btn-primary btn-sm" disabled>Log & save</button>'
+      +'</div></div>';
+    document.body.appendChild(ov);
+    const ok=ov.querySelector('#tsc-ok'),h=ov.querySelector('#tsc-h'),m=ov.querySelector('#tsc-m');
+    function upd(){ok.disabled=!(sel>0);ok.textContent=sel>0?('Log '+fmtSec(sel)+' & save'):'Log & save';}
+    ov.querySelectorAll('.tsc-chip').forEach(function(b){b.onclick=function(){
+      ov.querySelectorAll('.tsc-chip').forEach(function(x){x.style.background='var(--bg3)';x.style.color='var(--text)';});
+      b.style.background='var(--accent)';b.style.color='#000';h.value='';m.value='';sel=parseInt(b.dataset.s);upd();};});
+    function manual(){
+      ov.querySelectorAll('.tsc-chip').forEach(function(x){x.style.background='var(--bg3)';x.style.color='var(--text)';});
+      sel=(parseInt(h.value)||0)*3600+(parseInt(m.value)||0)*60;upd();}
+    h.oninput=manual;m.oninput=manual;
+    function done(v){window._tscNote=(ov.querySelector('#tsc-n').value||'').trim();ov.remove();resolve(v);}
+    ov.querySelector('#tsc-cancel').onclick=function(){done(null);};
+    const sk=ov.querySelector('#tsc-skip');if(sk)sk.onclick=function(){done(0);};
+    ok.onclick=function(){if(sel>0)done(sel);};
+    ov.addEventListener('click',function(e){if(e.target===ov)done(null);});
+  });
 }
 
 async function quickLogTime(taskId, hInputId, mInputId, noteInputId){
@@ -7135,6 +7260,7 @@ function sideNavHTML(){
   const navPages=[
     {id:'dashboard',label:'Dashboard',icon:'<polyline points="3 9 12 2 21 9"/><polyline points="9 22 9 12 15 12 15 22"/><rect x="3" y="9" width="18" height="13"/>'},
     {id:'tasks',label:'Tasks',icon:'<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>'},
+    {id:'myday',label:'My Day',icon:'<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>'},
     {id:'drill',label:'Explorer',icon:'<circle cx="12" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="19" r="2"/><line x1="12" y1="7" x2="5" y2="17"/><line x1="12" y1="7" x2="19" y2="17"/>'},
 
 
@@ -7301,6 +7427,7 @@ function pageHTML(){
   if(curPage==='home')return homePage();
   if(curPage==='dashboard')return dashPage();
   if(curPage==='tasks')return tasksPage();
+  if(curPage==='myday')return myDayPage();
   if(curPage==='drill')return drillPage();
   if(curPage==='calendar')return calendarPage();
   if(curPage==='certs')return certsPage();
@@ -11374,7 +11501,6 @@ async function saveTaskStatus(id){
   const newStatus=document.getElementById('edit-status')?.value;
   const newPriority=document.getElementById('edit-priority')?.value||t.priority;
   const sts=taskStatuses(t);const terminalSt=sts[sts.length-1];
-  if(newStatus===terminalSt&&!(t.seconds>0)){toast('⚠ Cannot sign off with 0 time logged');return;}
   if(requiresUDIN(t)&&newStatus===terminalSt){
     // Use hasValidUDIN which checks: cert by certId, cert by taskId, t.udins, client fallback
     if(!hasValidUDIN(t)){
@@ -11384,6 +11510,23 @@ async function saveTaskStatus(id){
       toast('⚠ UDIN required. '+certInfo+'. Update UDIN in the Certificates tab.');
       return;
     }
+  }
+  // Ask for time spent whenever the status actually changes
+  if(newStatus&&newStatus!==t.status){
+    const timerOnThis=activeTimer&&activeTimer.taskId===id;
+    if(timerOnThis&&newStatus===terminalSt){await stopTimer();}
+    else if(!timerOnThis){
+      const mustLog=(newStatus===terminalSt)&&!(t.seconds>0);
+      const secs=await askTimeOnStatusChange(t,t.status,newStatus,mustLog);
+      if(secs===null){toast('Status not changed');return;}
+      if(secs>0){
+        const saved=await logTimeEntryFor(id,secs,window._tscNote||('Status → '+newStatus),today());
+        if(saved>0)toast('✓ '+fmtSec(saved)+' logged');
+        else if(mustLog){toast('⚠ Time could not be logged, so the task cannot be signed off');return;}
+      }
+    }
+    const tNow=TASKS.find(x=>x.id===id)||t;
+    if(newStatus===terminalSt&&!((tNow.seconds||0)>0||(t.seconds||0)>0)){toast('⚠ Cannot sign off with 0 time logged');return;}
   }
   const updates={status:newStatus,priority:newPriority};
   // If task was approved and status changes away from terminal, reset approval

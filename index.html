@@ -1101,6 +1101,7 @@ function checkLoaded(){
   if(Object.values(loaded).every(Boolean)){
     syncStatus='ok';
     checkRecurringTasks();
+    setTimeout(runNotificationJobs,4000);
     // Security: make sensitive arrays non-enumerable in window scope
     // This prevents window.TASKS etc. from appearing in console autocomplete
     // Security: clear seed data and make sensitive vars non-enumerable
@@ -6457,7 +6458,7 @@ function tickTimer(){if(!activeTimer)return;const sec=liveSec(activeTimer);docum
 
 // Bulk select
 function toggleBulkSelect(id){if(selectedTasks.has(id))selectedTasks.delete(id);else selectedTasks.add(id);render()}
-async function applyBulk(field,val){if(!selectedTasks.size)return;const ids=[...selectedTasks];await Promise.all(ids.map(id=>fbUpd('tasks/'+id,{[field]:val})));selectedTasks.clear();bulkMode=false;closeModal();toast(ids.length+' tasks updated \u2713')}
+async function applyBulk(field,val){if(!selectedTasks.size)return;const ids=[...selectedTasks];const before={};ids.forEach(id=>{const t=TASKS.find(x=>x.id===id);if(t)before[id]={...t};});await Promise.all(ids.map(id=>fbUpd('tasks/'+id,{[field]:val})));if(field==='status')ids.forEach(id=>{const t=before[id];if(t&&t.status!==val)notifyStatusChange(t,t.status,val);});selectedTasks.clear();bulkMode=false;closeModal();toast(ids.length+' tasks updated \u2713')}
 async function applyBulkAssignee(){const val=document.getElementById('ba-val')?.value;if(!val)return;const ids=[...selectedTasks];await Promise.all(ids.map(async id=>{const t=TASKS.find(x=>x.id===id);if(!t)return;const cur=Array.isArray(t.assignees)?t.assignees:(t.assigneeId?[t.assigneeId]:[]);if(!cur.includes(val))await fbUpd('tasks/'+id,{assignees:[...cur,val]})}));selectedTasks.clear();bulkMode=false;closeModal();toast(ids.length+' tasks updated \u2713')}
 async function applyBulkDueDate(){
   const val=document.getElementById('bd-val')?.value;if(!val)return;
@@ -7062,6 +7063,7 @@ async function finishLogin(cred, realEmail){
   loaded.timer=true;
   db.ref().off();
   startListeners();
+  setTimeout(runNotificationJobs,6000);setTimeout(runNotificationJobs,20000);
   db.ref('active_timers/'+currentUser.id).on('value',s=>{
     activeTimer=s.val()||null;
     clearInterval(timerInterval);timerInterval=null;
@@ -10229,6 +10231,72 @@ function pushNotif(userId, type, title, body, taskId){
   if(userId===currentUser?.id) showDesktopNotif(title,body||'',taskId);
 }
 
+// ─── Role-based task notifications ──────────────────────────────────────
+// Admin/Super Admin: all tasks. Manager: tasks in their department(s). Staff: tasks assigned to them.
+function userDeptIds(u){return Array.isArray(u.deptIds)&&u.deptIds.length?u.deptIds:(u.deptId?[u.deptId]:[]);}
+function taskWatchers(t){
+  const ids=new Set();
+  taskAssignees(t).forEach(function(a){if(a&&a.id)ids.add(a.id);});
+  if(t.private){if(t.ownerId)ids.add(t.ownerId);return [...ids];} // private tasks: owner + assignees only
+  USERS.forEach(function(u){
+    if(!u||u.active===false)return;
+    if(u.role==='superadmin'||u.role==='admin')ids.add(u.id);
+    else if(u.role==='manager'&&userDeptIds(u).includes(t.deptId))ids.add(u.id);
+  });
+  return [...ids];
+}
+function notifyTaskWatchers(t,type,title,body,skipIds){
+  const skip=new Set([currentUser&&currentUser.id].concat(skipIds||[]));
+  taskWatchers(t).filter(function(id){return !skip.has(id);}).forEach(function(id){pushNotif(id,type,title,body,t.id);});
+}
+function notifyStatusChange(t,oldStatus,newStatus){
+  const sts=taskStatuses(t);const closed=newStatus===sts[sts.length-1]||['Signed Off','Acknowledgement','Closed','Filed'].includes(newStatus);
+  const who=currentUser?currentUser.name:'';
+  if(closed) notifyTaskWatchers(t,'task_closed','✅ Task closed: '+t.title,(getClient(t.clientId)?.name||'')+' · by '+who);
+  else notifyTaskWatchers(t,'status_changed','🔄 '+t.title,(oldStatus||'—')+' → '+newStatus+' · by '+who);
+}
+// Runs once per app load. Overdue alerts are claimed per task with a transaction so only one device sends them.
+let _notifJobsRan=false;
+function runNotificationJobs(){
+  if(_notifJobsRan||!currentUser||currentUser.role==='client'||!loaded.tasks||!loaded.users||typeof db==='undefined'||!db||typeof _isFile!=='undefined'&&_isFile)return;
+  _notifJobsRan=true;
+  try{checkOverdueNotifs();}catch(e){console.warn('[notif] overdue',e);}
+  try{sendDailySummary();}catch(e){console.warn('[notif] summary',e);}
+}
+function checkOverdueNotifs(){
+  const td=today();
+  const cutoff=new Date(Date.now()-3*86400000).toISOString().slice(0,10);
+  TASKS.forEach(function(t){
+    if(!t||!t.dueDate||t.dueDate>=td||isTaskTerminal(t))return;
+    if(t.overdueNotifiedFor===t.dueDate)return;
+    const old=t.dueDate<cutoff; // overdue for more than 3 days before this feature: mark silently, daily summary covers them
+    db.ref('tasks/'+t.id+'/overdueNotifiedFor').transaction(function(cur){return cur===t.dueDate?undefined:t.dueDate;},function(err,committed){
+      if(err||!committed||old)return;
+      const body=(getClient(t.clientId)?.name||'')+' · was due '+fmtDate(t.dueDate);
+      taskWatchers(t).forEach(function(id){pushNotif(id,'task_overdue','⚠ Overdue: '+t.title,body,t.id);});
+    },false);
+  });
+}
+function sendDailySummary(){
+  const u=currentUser,td=today();
+  const yd=new Date(Date.now()-86400000).toISOString().slice(0,10);
+  db.ref('notif_meta/summary/'+u.id+'/'+td).transaction(function(cur){return cur?undefined:Date.now();},function(err,committed){
+    if(err||!committed)return;
+    let scope,label;
+    if(u.role==='superadmin'||u.role==='admin'){scope=TASKS.filter(function(t){return !t.private;});label='Firm';}
+    else if(u.role==='manager'){const d=userDeptIds(u);scope=TASKS.filter(function(t){return !t.private&&d.includes(t.deptId);});label=d.map(function(id){return getDept(id)?.name;}).filter(Boolean).join(', ')||'Your dept';}
+    else{scope=TASKS.filter(function(t){return taskAssignees(t).some(function(a){return a.id===u.id;});});label='Your tasks';}
+    const open=scope.filter(function(t){return !isTaskTerminal(t);});
+    const dueToday=open.filter(function(t){return t.dueDate===td;}).length;
+    const overdue=open.filter(function(t){return t.dueDate&&t.dueDate<td;}).length;
+    const created=scope.filter(function(t){return t.createdAt===yd;}).length;
+    const closed=scope.filter(function(t){return isTaskTerminal(t)&&Array.isArray(t.changeLog)&&t.changeLog.some(function(l){return l&&l.action==='status_change'&&l.ts&&new Date(l.ts).toISOString().slice(0,10)===yd;});}).length;
+    const pending=(u.role!=='employee')?scope.filter(function(t){return t.approvalStatus==='pending';}).length:0;
+    const parts=['Due today: '+dueToday,'Overdue: '+overdue,'Open: '+open.length,'Yesterday — created '+created+', closed '+closed];
+    if(pending)parts.push('Awaiting approval: '+pending);
+    pushNotif(u.id,'daily_summary','📊 Daily summary · '+label,parts.join(' · '),null);
+  },false);
+}
 function pushNotifToRole(role, type, title, body, taskId){
   USERS.filter(u=>u.role===role).forEach(u=>pushNotif(u.id,type,title,body,taskId));
 }
@@ -10253,7 +10321,7 @@ function updateNotifBadge(){
 function notifCentreHTML(){
   const mine=NOTIFICATIONS.filter(n=>n.userId===currentUser.id).sort((a,b)=>b.ts-a.ts).slice(0,50);
   const unreadCnt=mine.filter(n=>!n.read).length;
-  const typeIcon={task_assigned:'📋',status_changed:'🔄',comment:'💬',approval:'⏳',rejected:'❌',reminder:'⏰',system:'🔔'};
+  const typeIcon={task_assigned:'📋',status_changed:'🔄',task_created:'🆕',task_closed:'✅',task_overdue:'⚠️',daily_summary:'📊',comment:'💬',approval:'⏳',rejected:'❌',reminder:'⏰',system:'🔔'};
   return mHdr('Notifications')
     +(unreadCnt?'<button class="btn btn-ghost btn-sm mb-10" onclick="markAllNotifsRead();closeModal()">✓ Mark all read</button>':'')
     +(mine.length?mine.map(n=>`<div style="display:flex;gap:10px;padding:10px 0;border-bottom:1px solid var(--border);cursor:pointer;${n.read?'':'background:var(--accent-bg);margin:0 -16px;padding:10px 16px;'}" onclick="markNotifRead('${n.id}');${n.taskId?`openModal('taskDetail',{id:'${n.taskId}'});`:'closeModal();'}">
@@ -11138,6 +11206,8 @@ async function createTask(){
     }
   });
   logChange(t.id,'created','Task created by '+currentUser.name);
+  // Admins + dept managers (assignees already notified above)
+  notifyTaskWatchers(t,'task_created','🆕 New task: '+title,(getClient(clientId)?.name||'')+' · by '+currentUser.name,assignees);
   emailOnTaskCreate(t).catch(function(){});
   // WhatsApp notification on task creation
   if(clientId&&WHATSAPP_CFG?.enabled){
@@ -11539,13 +11609,9 @@ async function saveTaskStatus(id){
   if(newStatus===terminalSt&&(t.approvalStatus==='none'||t.approvalStatus===undefined))updates.approvalStatus='pending';
   await fbUpd('tasks/'+id,updates);
   logChange(id,'status_change',t.status+' → '+newStatus);
-  // Notify assignees of status change (push + email on terminal)
-  const asgns2=Array.isArray(t.assignees)?t.assignees:(t.assigneeId?[t.assigneeId]:[]);
+  // Notify assignees, dept managers and admins (push + email on terminal)
   const isTerminal=(newStatus===terminalSt);
-  asgns2.filter(uid2=>uid2!==currentUser.id).forEach(uid2=>{
-    pushNotif(uid2,'status_changed','🔄 Status updated: '+newStatus,t.title,id);
-    showDesktopNotif('🔄 '+t.title,'Status: '+newStatus,id);
-  });
+  if(newStatus!==t.status) notifyStatusChange(t,t.status,newStatus);
   // Email notification on task close (Rules 1+)
   if(isTerminal){
     emailOnTaskClose({...t, status:newStatus}).catch(function(){});
@@ -12492,7 +12558,8 @@ try{var sl=document.getElementById("splash-logo");if(sl)sl.src=RB_LOGO;}catch(e)
           currentUser=stored;
           /* auth log removed */
           // Re-attach per-user timer listener
-          db.ref('active_timers/'+currentUser.id).on('value',s=>{
+          setTimeout(runNotificationJobs,6000);setTimeout(runNotificationJobs,20000);
+  db.ref('active_timers/'+currentUser.id).on('value',s=>{
             activeTimer=s.val()||null;
             clearInterval(timerInterval);timerInterval=null;
             if(activeTimer)timerInterval=setInterval(tickTimer,1000);

@@ -728,7 +728,7 @@ function fbUpdRaw(p,v){if(_isFile){_localUpd(p,v);return Promise.resolve();}retu
 // ═══════════════════════════════════════
 const AUDIT_PATH='audit_log';
 // Paths that are system noise or private conversation — never logged
-const AUDIT_SKIP_COLS=['audit_log','notifications','notif_log','active_timers','chat_messages','chat_rooms','batch_logs'];
+const AUDIT_SKIP_COLS=['scribbles','audit_log','notifications','notif_log','active_timers','chat_messages','chat_rooms','batch_logs'];
 // Fields ignored when diffing (bookkeeping, timer ticks, per-task history copy)
 const AUDIT_IGNORE_FIELDS=['changeLog','seconds','lastLoginAt','lastSeen','updatedAt','_ts','dueDateChanges'];
 // Fields whose values must never be written to the log
@@ -6914,7 +6914,7 @@ async function hashPassword(pw){const enc=new TextEncoder().encode(pw);const buf
 // ═══════════════════════════════════════
 function navigate(page,tab=0){curPage=page;curTab=tab;searchOpen=false;searchQuery='';if(page==='reports'&&tab===0){reportFilter.dateFrom=today();reportFilter.dateTo=today();}bulkMode=false;selectedTasks.clear();if(page!=='drill'){drillState={dept:null,subdept:null,status:null};window._drillGroup='status';window._drillSelected={};}render();window.scrollTo({top:0,behavior:'smooth'})}
 function openModal(type,data={}){console.log('[TaskHub] openModal:',type,data);modalState={type,data};try{render();}catch(e){console.error('[TaskHub] render after openModal failed:',e.message,e.stack);}}
-function closeModal(){modalState=null;render()}
+function closeModal(){if(window._scribbleLink&&modalState&&modalState.type==='newTask')window._scribbleLink=null;modalState=null;render()}
 
 function render(){
   _rendered=true;
@@ -7277,6 +7277,7 @@ function sideNavHTML(){
     
     {id:'summary',label:'Daily Summary',icon:'<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="14" x2="21" y2="14"/>'},
 
+    {id:'scribble',label:'Scribble Pad',show:canScribble(),icon:'<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',color:'var(--amber)'},
     {id:'reminders-list',label:'Reminders',icon:'<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>'},
 
 
@@ -7424,6 +7425,266 @@ function auditLogPage(){
   </div>`;
 }
 
+// ═══════════════════════════════════════
+//  SCRIBBLE PAD (Admin / Super Admin only)
+//  One placard per person under /scribbles/{userId} = {text,updatedAt,updatedBy}.
+//  "Read" parses each line into a suggested task (client, due date, priority,
+//  co-assignees detected) that opens the normal New Task form pre-filled.
+//  Lines turned into tasks are prefixed with ✅ on the placard.
+// ═══════════════════════════════════════
+let SCRIBBLES={};
+let scribbleUI={sel:LS.get('scribbleSel','all'),onlyNotes:LS.get('scribbleOnlyNotes',false),open:{},saving:{}};
+let _scribbleRef=null,_scribbleTimers={};
+function canScribble(){return !!currentUser&&(currentUser.role==='superadmin'||currentUser.role==='admin');}
+function scribbleAttach(){
+  if(_scribbleRef||!canScribble()||_isFile)return;
+  _scribbleRef=db.ref('scribbles');
+  _scribbleRef.on('value',function(s){
+    SCRIBBLES=s.val()||{};
+    if(curPage!=='scribble')return;
+    // Update placards in place; never overwrite the one being typed in
+    Object.keys(SCRIBBLES).forEach(function(id){
+      const ta=document.getElementById('scr-ta-'+id);
+      if(ta&&document.activeElement!==ta&&!_scribbleTimers[id]&&ta.value!==(SCRIBBLES[id].text||'')){ta.value=SCRIBBLES[id].text||'';scribbleRefreshCard(id);}
+      const m=document.getElementById('scr-meta-'+id);if(m)m.innerHTML=scribbleMeta(id);
+    });
+  },function(e){
+    _scribbleRef=null;
+    if(e&&e.code==='PERMISSION_DENIED')toast('Scribble Pad: permission denied — add a "scribbles" rule in Firebase');
+  });
+}
+function scribblePeople(){
+  return USERS.filter(function(u){return (u.role==='employee'||u.role==='manager'||u.role==='superadmin'||u.role==='admin')&&u.active!==false;})
+    .sort(function(a,b){return (a.name||'').localeCompare(b.name||'');});
+}
+function scribbleUserDepts(u){return Array.isArray(u.deptIds)&&u.deptIds.length?u.deptIds:(u.deptId?[u.deptId]:[]);}
+function scribbleMeta(id){
+  const s=SCRIBBLES[id];
+  if(scribbleUI.saving[id])return '<span style="color:var(--amber)">Saving…</span>';
+  if(!s||!s.updatedAt)return 'Empty';
+  const by=getUser(s.updatedBy);
+  const d=new Date(s.updatedAt);
+  return 'Saved '+d.toLocaleDateString('en-IN',{day:'numeric',month:'short'})+' '+d.toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'})+(by?' · '+escHtml(shortName(by.name)):'');
+}
+function scribbleInput(id,el){
+  scribbleUI.saving[id]=true;
+  const m=document.getElementById('scr-meta-'+id);if(m)m.innerHTML=scribbleMeta(id);
+  clearTimeout(_scribbleTimers[id]);
+  const text=el.value;
+  _scribbleTimers[id]=setTimeout(function(){
+    delete _scribbleTimers[id];
+    scribbleSave(id,text);
+  },700);
+  if(scribbleUI.open[id])scribbleRefreshCard(id);
+}
+function scribbleSave(id,text){
+  SCRIBBLES[id]=Object.assign({},SCRIBBLES[id]||{},{text:text,updatedAt:Date.now(),updatedBy:currentUser.id});
+  const p=_isFile?Promise.resolve():db.ref('scribbles/'+id).update({text:text,updatedAt:firebase.database.ServerValue.TIMESTAMP,updatedBy:currentUser.id});
+  return p.then(function(){delete scribbleUI.saving[id];const m=document.getElementById('scr-meta-'+id);if(m)m.innerHTML=scribbleMeta(id);})
+    .catch(function(e){delete scribbleUI.saving[id];toast('⚠ Scribble not saved: '+(e&&e.code==='PERMISSION_DENIED'?'permission denied':(e&&e.message||'error')));});
+}
+function scribbleText(id){const ta=document.getElementById('scr-ta-'+id);return ta?ta.value:((SCRIBBLES[id]&&SCRIBBLES[id].text)||'');}
+
+// ── Reading the write-up ────────────────────────────────
+function _scrYMD(d){const z=function(n){return String(n).padStart(2,'0');};return d.getFullYear()+'-'+z(d.getMonth()+1)+'-'+z(d.getDate());}
+const _SCR_MON={jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,sept:8,oct:9,nov:10,dec:11};
+const _SCR_DOW={sun:0,sunday:0,mon:1,monday:1,tue:2,tues:2,tuesday:2,wed:3,wednesday:3,thu:4,thur:4,thurs:4,thursday:4,fri:5,friday:5,sat:6,saturday:6};
+function scribbleDetectDate(line){
+  const now=new Date();now.setHours(0,0,0,0);
+  const pre='(?:\\b(?:by|on|before|due|till|until)\\s+)?';
+  let m,d=null,re;
+  const tries=[
+    [new RegExp(pre+'\\b(today|tdy|eod)\\b','i'),function(){return new Date(now);}],
+    [new RegExp(pre+'\\b(day after tomorrow|day after)\\b','i'),function(){const x=new Date(now);x.setDate(x.getDate()+2);return x;}],
+    [new RegExp(pre+'\\b(tomorrow|tmrw|tmr|tom)\\b','i'),function(){const x=new Date(now);x.setDate(x.getDate()+1);return x;}],
+    [new RegExp(pre+'\\bin\\s+(\\d{1,2})\\s+days?\\b','i'),function(mm){const x=new Date(now);x.setDate(x.getDate()+parseInt(mm[1],10));return x;}],
+    [new RegExp(pre+'\\b(next week)\\b','i'),function(){const x=new Date(now);x.setDate(x.getDate()+7);return x;}],
+    [new RegExp(pre+'\\b(\\d{1,2})[\\/\\-.](\\d{1,2})(?:[\\/\\-.](\\d{2,4}))?\\b','i'),function(mm){
+      const dd=parseInt(mm[1],10),mo=parseInt(mm[2],10)-1;let yy=mm[3]?parseInt(mm[3],10):now.getFullYear();if(yy<100)yy+=2000;
+      if(mo<0||mo>11||dd<1||dd>31)return null;const x=new Date(yy,mo,dd);if(!mm[3]&&x<now)x.setFullYear(yy+1);return x;}],
+    [new RegExp(pre+'\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(jan|feb|mar|apr|may|jun|jul|aug|sept|sep|oct|nov|dec)[a-z]*\\b','i'),function(mm){
+      const x=new Date(now.getFullYear(),_SCR_MON[mm[2].toLowerCase()],parseInt(mm[1],10));if(x<now)x.setFullYear(x.getFullYear()+1);return x;}],
+    [new RegExp(pre+'\\b(jan|feb|mar|apr|may|jun|jul|aug|sept|sep|oct|nov|dec)[a-z]*\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b','i'),function(mm){
+      const x=new Date(now.getFullYear(),_SCR_MON[mm[1].toLowerCase()],parseInt(mm[2],10));if(x<now)x.setFullYear(x.getFullYear()+1);return x;}],
+    [new RegExp(pre+'\\b(?:next\\s+)?(sunday|monday|tuesday|wednesday|thursday|friday|saturday|sun|mon|tues|tue|wed|thurs|thur|thu|fri|sat)\\b','i'),function(mm){
+      const t=_SCR_DOW[mm[1].toLowerCase()];const x=new Date(now);let diff=(t-x.getDay()+7)%7;if(diff===0)diff=7;x.setDate(x.getDate()+diff);return x;}],
+  ];
+  for(let i=0;i<tries.length;i++){
+    re=tries[i][0];m=line.match(re);
+    if(m){d=tries[i][1](m);if(d&&!isNaN(d))return {date:_scrYMD(d),match:m[0]};}
+  }
+  return null;
+}
+function _scrNormClient(n){return (n||'').toLowerCase().replace(/\b(pvt|private|ltd|limited|llp|co|company|and|the|inc)\b\.?/g,' ').replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();}
+function scribbleDetectClient(line){
+  const L=' '+line.toLowerCase().replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ')+' ';
+  let best=null,bestLen=0;
+  CLIENTS.forEach(function(c){const n=_scrNormClient(c.name);if(n.length>=3&&L.indexOf(' '+n+' ')>=0&&n.length>bestLen){best=c;bestLen=n.length;}});
+  if(best)return best;
+  // Fall back to first significant word of the client name, only if exactly one client has it
+  const hits=CLIENTS.filter(function(c){const w=_scrNormClient(c.name).split(' ')[0]||'';return w.length>=4&&L.indexOf(' '+w+' ')>=0;});
+  return hits.length===1?hits[0]:null;
+}
+function scribbleDetectPeople(line,ownerId){
+  const L=' '+line.toLowerCase().replace(/[^a-z ]/g,' ')+' ';
+  const firsts={};scribblePeople().forEach(function(u){const f=(shortName(u.name)||'').toLowerCase();if(f.length>=3){(firsts[f]=firsts[f]||[]).push(u.id);}});
+  const out=[];
+  Object.keys(firsts).forEach(function(f){if(firsts[f].length===1&&firsts[f][0]!==ownerId&&L.indexOf(' '+f+' ')>=0)out.push(firsts[f][0]);});
+  return out;
+}
+function scribbleParse(id){
+  const text=scribbleText(id);
+  const owner=getUser(id);
+  const items=[];
+  text.split('\n').forEach(function(raw,idx){
+    const t=raw.trim();
+    if(!t||/^(✅|✓|☑|x\s|\[x\])/i.test(t)||/^[-=_*#]{3,}$/.test(t))return;
+    let line=t.replace(/^(\d{1,2}[.)]|[-*•·>]|\[\s?\])\s*/,'');
+    if(line.length<3)return;
+    let priority='medium';
+    if(/!!|\b(urgent|asap|imp|important|high|priority)\b/i.test(line))priority='high';
+    else if(/\b(low|whenever|no rush)\b/i.test(line))priority='low';
+    const dd=scribbleDetectDate(line);
+    let title=line;
+    if(dd)title=title.replace(dd.match,' ');
+    title=title.replace(/!+/g,' ').replace(/\s{2,}/g,' ').replace(/[\s,;:\-–]+$/,'').replace(/^[\s,;:\-–]+/,'').trim();
+    if(!title)title=line;
+    title=title.charAt(0).toUpperCase()+title.slice(1);
+    const client=scribbleDetectClient(line);
+    const co=scribbleDetectPeople(line,id);
+    items.push({idx:idx,raw:raw,title:title,priority:priority,dueDate:dd?dd.date:'',clientId:client?client.id:'',
+      assignees:[id].concat(co),deptId:owner?scribbleUserDepts(owner)[0]||'':''});
+  });
+  return items;
+}
+function scribbleItemsHTML(id){
+  const items=scribbleParse(id);
+  if(!items.length)return '<div style="font-size:12px;color:var(--text3);padding:8px 2px">Nothing to read yet — write one item per line. Lines marked ✅ are already tasks.</div>';
+  return '<div style="display:flex;justify-content:space-between;align-items:center;margin:4px 0 6px"><span style="font-size:11px;color:var(--text3)">'+items.length+' item'+(items.length>1?'s':'')+' found</span>'
+    +(items.length>1?'<button class="btn btn-primary btn-xs" onclick="scribbleCreateAll(\''+id+'\')">➕ Create all ('+items.length+')</button>':'')+'</div>'
+    +items.map(function(it,i){
+      const cl=it.clientId?getClient(it.clientId):null;
+      const chips=[];
+      if(cl)chips.push('<span class="scr-chip">🏢 '+escHtml(cl.name)+'</span>');else chips.push('<span class="scr-chip" style="color:var(--amber)">No client found</span>');
+      chips.push(it.dueDate?'<span class="scr-chip">📅 '+fmtDate(it.dueDate)+'</span>':'<span class="scr-chip" style="color:var(--amber)">No due date</span>');
+      if(it.priority!=='medium')chips.push('<span class="scr-chip" style="color:'+priorityColor(it.priority)+'">'+(it.priority==='high'?'🔥 High':'Low')+'</span>');
+      it.assignees.slice(1).forEach(function(a){const u=getUser(a);if(u)chips.push('<span class="scr-chip">👤 +'+escHtml(shortName(u.name))+'</span>');});
+      return '<div class="scr-item"><div style="flex:1;min-width:0"><div style="font-size:12.5px;font-weight:500;word-break:break-word">'+escHtml(it.title)+'</div>'
+        +'<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px">'+chips.join('')+'</div></div>'
+        +'<button class="btn btn-ghost btn-xs" style="flex-shrink:0" onclick="scribbleCreateOne(\''+id+'\','+i+')">➕ Task</button></div>';
+    }).join('');
+}
+function scribbleRefreshCard(id){
+  const box=document.getElementById('scr-read-'+id);
+  if(box&&scribbleUI.open[id])box.innerHTML=scribbleItemsHTML(id);
+}
+function scribbleToggleRead(id){
+  scribbleUI.open[id]=!scribbleUI.open[id];
+  const box=document.getElementById('scr-read-'+id);
+  if(box){box.style.display=scribbleUI.open[id]?'block':'none';if(scribbleUI.open[id])box.innerHTML=scribbleItemsHTML(id);}
+  const b=document.getElementById('scr-readbtn-'+id);if(b)b.textContent=scribbleUI.open[id]?'📖 Hide':'📖 Read & make tasks';
+}
+function _scribbleOpenTaskForm(id,it,remaining){
+  const owner=getUser(id);
+  window._scribbleLink={userId:id,raw:it.raw,queue:remaining||[]};
+  openModal('newTask',{prefill:{title:it.title,deptId:it.deptId||'',clientId:it.clientId||'',dueDate:it.dueDate||'',priority:it.priority,
+    assignees:it.assignees,notes:'From Scribble Pad ('+(owner?owner.name:'')+', '+fmtDate(today())+'): '+it.raw.trim()}});
+}
+function scribbleCreateOne(id,i){
+  const items=scribbleParse(id);const it=items[i];if(!it)return;
+  _scribbleOpenTaskForm(id,it,[]);
+}
+function scribbleCreateAll(id){
+  const items=scribbleParse(id);if(!items.length)return;
+  _scribbleOpenTaskForm(id,items[0],items.slice(1).map(function(x){return x.raw;}));
+}
+// Called from createTask() right after the task is saved
+function scribbleAfterCreate(taskId){
+  const link=window._scribbleLink;if(!link)return;
+  window._scribbleLink=null;
+  const text=(SCRIBBLES[link.userId]&&SCRIBBLES[link.userId].text)||'';
+  const lines=text.split('\n');
+  const k=lines.indexOf(link.raw);
+  if(k>=0){lines[k]='✅ '+link.raw.trim();scribbleSave(link.userId,lines.join('\n'));}
+  // Continue "Create all" with the next line still on the pad
+  const queue=link.queue||[];
+  if(queue.length){
+    let tries=0;
+    (function next(){
+      if(modalState){if(++tries<25)setTimeout(next,400);return;}
+      const items=scribbleParse(link.userId);
+      let nx=null,rest=[];
+      for(let q=0;q<queue.length;q++){const f=items.find(function(x){return x.raw===queue[q];});if(f){nx=f;rest=queue.slice(q+1);break;}}
+      if(nx){toast('Next scribble item ('+(rest.length+1)+' left)');_scribbleOpenTaskForm(link.userId,nx,rest);}
+    })();
+  }
+}
+function scribbleClearDone(id){
+  const text=scribbleText(id);
+  const kept=text.split('\n').filter(function(l){return !/^\s*✅/.test(l);});
+  if(kept.length===text.split('\n').length){toast('No ✅ lines to clear');return;}
+  const ta=document.getElementById('scr-ta-'+id);if(ta)ta.value=kept.join('\n');
+  scribbleSave(id,kept.join('\n'));scribbleRefreshCard(id);toast('Cleared converted lines');
+}
+function scribbleSetSel(v){scribbleUI.sel=v;LS.set('scribbleSel',v);render();}
+
+function scribblePlacard(u,big){
+  const s=SCRIBBLES[u.id]||{};
+  const dept=getDept(scribbleUserDepts(u)[0]);
+  const open=!!scribbleUI.open[u.id];
+  const pending=(s.text||'').split('\n').filter(function(l){const t=l.trim();return t&&!/^✅/.test(t);}).length;
+  return '<div class="scr-card">'
+    +'<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">'
+      +'<div class="avatar '+avClass(u.id)+'" style="width:28px;height:28px;font-size:10px;flex-shrink:0">'+initials(u.name)+'</div>'
+      +'<div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:600;cursor:pointer" onclick="scribbleSetSel(\'u:'+u.id+'\')">'+escHtml(u.name)+'</div>'
+      +'<div style="font-size:10px;color:var(--text3)">'+(dept?escHtml(dept.name):'—')+' · <span id="scr-meta-'+u.id+'">'+scribbleMeta(u.id)+'</span></div></div>'
+      +(pending?'<span class="nav-badge" style="position:static">'+pending+'</span>':'')
+    +'</div>'
+    +'<textarea id="scr-ta-'+u.id+'" class="scr-paper" style="min-height:'+(big?'340px':'150px')+'" placeholder="Scribble for '+escHtml(shortName(u.name))+'… one item per line&#10;e.g. Ratan Industries GSTR-3B by Friday urgent" oninput="scribbleInput(\''+u.id+'\',this)">'+escHtml(s.text||'')+'</textarea>'
+    +'<div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">'
+      +'<button class="btn btn-ghost btn-xs" id="scr-readbtn-'+u.id+'" onclick="scribbleToggleRead(\''+u.id+'\')">'+(open?'📖 Hide':'📖 Read & make tasks')+'</button>'
+      +'<button class="btn btn-ghost btn-xs" onclick="scribbleClearDone(\''+u.id+'\')" title="Remove lines already turned into tasks">🧹 Clear ✅</button>'
+    +'</div>'
+    +'<div id="scr-read-'+u.id+'" style="display:'+(open?'block':'none')+';margin-top:8px;border-top:1px dashed var(--border);padding-top:6px">'+(open?scribbleItemsHTML(u.id):'')+'</div>'
+  +'</div>';
+}
+function scribblePage(){
+  scribbleAttach();
+  const people=scribblePeople();
+  const sel=scribbleUI.sel||'all';
+  let list=people;
+  if(sel.indexOf('u:')===0)list=people.filter(function(u){return u.id===sel.slice(2);});
+  else if(sel.indexOf('d:')===0)list=people.filter(function(u){return scribbleUserDepts(u).indexOf(sel.slice(2))>=0;});
+  if(scribbleUI.onlyNotes&&sel.indexOf('u:')!==0)list=list.filter(function(u){return ((SCRIBBLES[u.id]&&SCRIBBLES[u.id].text)||'').trim();});
+  const single=sel.indexOf('u:')===0;
+  const noDept=people.filter(function(u){return !scribbleUserDepts(u).length;});
+  let opts='<option value="all"'+(sel==='all'?' selected':'')+'>Everyone ('+people.length+')</option>';
+  DEPTS.forEach(function(d){
+    const ps=people.filter(function(u){return scribbleUserDepts(u).indexOf(d.id)>=0;});if(!ps.length)return;
+    opts+='<optgroup label="'+escHtml(d.name)+'"><option value="d:'+d.id+'"'+(sel==='d:'+d.id?' selected':'')+'>All in '+escHtml(d.name)+'</option>'
+      +ps.map(function(u){return '<option value="u:'+u.id+'"'+(sel==='u:'+u.id?' selected':'')+'>'+escHtml(u.name)+'</option>';}).join('')+'</optgroup>';
+  });
+  if(noDept.length)opts+='<optgroup label="No department">'+noDept.map(function(u){return '<option value="u:'+u.id+'"'+(sel==='u:'+u.id?' selected':'')+'>'+escHtml(u.name)+'</option>';}).join('')+'</optgroup>';
+  return '<style>'
+    +'.scr-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}'
+    +'.scr-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--r2);padding:12px;border-top:3px solid var(--amber)}'
+    +'.scr-paper{width:100%;box-sizing:border-box;resize:vertical;font-family:var(--font);font-size:13px;line-height:24px;color:var(--text);background:var(--bg3);border:1px solid var(--border);border-radius:var(--r);padding:0 10px;'
+      +'background-image:repeating-linear-gradient(to bottom,transparent 0,transparent 23px,rgba(127,127,127,.18) 23px,rgba(127,127,127,.18) 24px);background-attachment:local;outline:none}'
+    +'.scr-paper:focus{border-color:var(--amber)}'
+    +'.scr-item{display:flex;align-items:flex-start;gap:8px;padding:7px 6px;border-radius:var(--r);background:var(--bg3);margin-bottom:5px}'
+    +'.scr-chip{font-size:10px;padding:1px 7px;border-radius:99px;border:1px solid var(--border);color:var(--text2);white-space:nowrap}'
+    +'</style>'
+    +'<div class="page-header"><div class="page-title">✏️ Scribble Pad</div></div>'
+    +'<div class="page-sub">Private jottings per person — visible only to admins. Use “Read & make tasks” to turn lines into tasks.</div>'
+    +'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px">'
+      +'<select class="form-select" style="max-width:280px" onchange="scribbleSetSel(this.value)">'+opts+'</select>'
+      +(single?'<button class="btn btn-ghost btn-sm" onclick="scribbleSetSel(\'all\')">← All placards</button>'
+        :'<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text2);cursor:pointer"><input type="checkbox"'+(scribbleUI.onlyNotes?' checked':'')+' onchange="scribbleUI.onlyNotes=this.checked;LS.set(\'scribbleOnlyNotes\',this.checked);render()"> Only placards with notes</label>')
+    +'</div>'
+    +(list.length?'<div class="scr-grid"'+(single?' style="grid-template-columns:1fr;max-width:760px"':'')+'>'+list.map(function(u){return scribblePlacard(u,single);}).join('')+'</div>'
+      :'<div style="text-align:center;padding:3rem;color:var(--text3)">No placards to show.</div>');
+}
+
 function pageHTML(){
   if(isClientUser()) return clientPortalPage();
   if(curPage==='home')return homePage();
@@ -7448,6 +7709,7 @@ function pageHTML(){
   if(curPage==='workflow')return workflowRulesPageHTML();
   if(curPage==='ai')return aiPage();
   if(curPage==='auditlog')return auditLogPage();
+  if(curPage==='scribble')return canScribble()?scribblePage():dashPage();
   return '';
 }
 
@@ -11052,14 +11314,14 @@ function newTaskHTML(data){
     <div style="font-size:11px;font-weight:600;color:var(--text3);margin-bottom:6px;text-transform:uppercase;letter-spacing:.5px">📋 Existing tasks for this client</div>
     <div id="f-client-tasks-list"></div>
   </div>
-  <div class="g2"><div class="form-row"><label class="form-label">Start Date <span style='font-size:10px;color:var(--text3)'>(optional)</span></label><input class="form-input" type="date" id="f-start"/></div><div class="form-row"><label class="form-label">Due Date</label><input class="form-input" type="date" id="f-due" min="${today()}"/><button type="button" class="btn btn-ghost btn-xs" style="margin-top:4px" onclick="document.getElementById('f-due').value=today()">Today</button></div></div>
+  <div class="g2"><div class="form-row"><label class="form-label">Start Date <span style='font-size:10px;color:var(--text3)'>(optional)</span></label><input class="form-input" type="date" id="f-start" value="${data.prefill?.startDate||''}"/></div><div class="form-row"><label class="form-label">Due Date</label><input class="form-input" type="date" id="f-due" min="${today()}" value="${data.prefill?.dueDate||''}"/><button type="button" class="btn btn-ghost btn-xs" style="margin-top:4px" onclick="document.getElementById('f-due').value=today()">Today</button></div></div>
   </div>
   <div id="f-unit-wrap" style="display:${data.prefill?.batchMode?'block':'none'}">
     <div class="form-row"><label class="form-label">Unit Label <span style="font-size:10px;color:var(--text3)">e.g. "returns", "forms", "clients"</span></label>
       <input class="form-input" id="f-unit" value="${data.prefill?.unit||''}" placeholder="e.g. returns filed"/></div>
   </div>
   <div id="f-client-wrap">
-  <div class="form-row"><label class="form-label">Notes</label><textarea class="form-textarea" id="f-notes">${data.prefill?.notes||''}</textarea></div>
+  <div class="form-row"><label class="form-label">Notes</label><textarea class="form-textarea" id="f-notes">${escHtml(data.prefill?.notes||'')}</textarea></div>
   <div style="margin-bottom:8px"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;background:var(--bg3);padding:9px 12px;border-radius:var(--r);border:1px solid var(--border)"><input type="checkbox" id="f-create-cert" onchange="toggleCertPanel()"/><span style="font-size:12px;font-weight:600">📋 Create Certificate for this task</span></label></div><div id="f-cert-fields" style="display:none;border:1px solid var(--border);border-radius:var(--r);margin-bottom:8px"><div style="background:var(--bg3);padding:8px 12px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between"><span style="font-size:10px;font-weight:700;color:var(--text3);text-transform:uppercase;letter-spacing:.5px">Certificate Details</span><span style="font-size:10px;color:var(--text3)">No: <b id="f-cert-no-preview" style="color:var(--accent);font-family:var(--mono)">—</b></span></div><div style="padding:10px"><div style="margin-bottom:8px"><label style="font-size:11px;font-weight:600;color:var(--text3);display:block;margin-bottom:4px">CA Firm *</label><select class="form-select" id="f-cert-firm" onchange="previewCertNo()" style="width:100%"><option value="">Select CA Firm…</option>${CA_FIRMS.map(f=>`<option value="${f.id}">${f.name}${f.scheme?" — "+f.scheme:""}</option>`).join("")}</select></div><div style="margin-bottom:8px"><label style="font-size:11px;font-weight:600;color:var(--text3);display:block;margin-bottom:4px">Certificate No. <span style="font-size:9px;font-weight:400;color:var(--text3)">(auto-generated — edit if needed)</span></label><input class="form-input" id="f-cert-no" style="font-family:var(--mono);font-weight:700;color:var(--accent);width:100%;box-sizing:border-box" placeholder="Will be set on save" oninput="this.dataset.manuallyEdited=this.value?'1':''" /></div><div style="margin-bottom:8px"><label style="font-size:11px;font-weight:600;color:var(--text3);display:block;margin-bottom:4px">Certificate Date</label><input class="form-input" type="date" id="f-cert-date" value="${today()}" style="width:100%;box-sizing:border-box"/></div><div style="margin-bottom:8px"><label style="font-size:11px;font-weight:600;color:var(--text3);display:block;margin-bottom:4px">Signing Member</label><input class="form-input" id="f-cert-member" placeholder="CA Name" style="width:100%;box-sizing:border-box"/></div><div style="margin-bottom:8px"><label style="font-size:11px;font-weight:600;color:var(--text3);display:block;margin-bottom:4px">Purpose / Description</label><input class="form-input" id="f-cert-purpose" placeholder="e.g. Statutory Audit Report 2024-25" style="width:100%;box-sizing:border-box"/></div><div style="margin-bottom:8px"><label style="font-size:11px;font-weight:600;color:var(--text3);display:block;margin-bottom:4px">UDIN <span style="font-size:9px;font-weight:400;color:var(--text3)">(optional — can add later)</span></label><input class="form-input" id="f-cert-udin" placeholder="18-character UDIN" maxlength="18" style="text-transform:uppercase;width:100%;box-sizing:border-box"/></div><div style="margin-bottom:4px"><label style="font-size:11px;font-weight:600;color:var(--text3);display:block;margin-bottom:4px">Notes <span style="font-size:9px;font-weight:400;color:var(--text3)">(optional)</span></label><input class="form-input" id="f-cert-notes" placeholder="Any additional notes" style="width:100%;box-sizing:border-box"/></div></div></div>
   <div class="form-row">
     <label class="form-label">Checklist <span style="font-size:10px;color:var(--text3)">one item per line</span></label>
@@ -11182,6 +11444,7 @@ async function createTask(){
     dueDateChanges:0
   };
   await fbSet('tasks/'+id,t);
+  try{scribbleAfterCreate(id);}catch(_){}
   // Notify assignees
   assignees.filter(uid2=>uid2!==currentUser.id).forEach(uid2=>{
     const u2=getUser(uid2);

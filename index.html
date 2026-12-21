@@ -293,11 +293,14 @@ body{font-size:var(--base-font)}
 .nav-toggle-btn{display:flex;align-items:center;justify-content:center;padding:10px;cursor:pointer;color:var(--text3);border-top:1px solid var(--border);margin-top:auto;flex-shrink:0}
 .nav-toggle-btn:hover{color:var(--text)}
 @media(min-width:769px){
-  .side-nav{width:var(--nav-w)!important}
-  .side-nav .nav-label{opacity:1!important;width:auto!important}
-  .side-nav .nav-section{opacity:1!important}
-  .side-nav .nav-badge{display:flex!important}
-  .main-area{margin-left:var(--nav-w)!important;max-width:calc(100vw - var(--nav-w))!important}
+  .side-nav:not(.collapsed){width:var(--nav-w)!important}
+  .side-nav:not(.collapsed) .nav-label{opacity:1!important;width:auto!important}
+  .side-nav:not(.collapsed) .nav-section{opacity:1!important}
+  .side-nav:not(.collapsed) .nav-badge{display:flex!important}
+  .main-area:not(.nav-collapsed){margin-left:var(--nav-w)!important;max-width:calc(100vw - var(--nav-w))!important}
+  .side-nav.collapsed{width:var(--nav-w-sm)!important}
+  .side-nav.collapsed .nav-item{padding:10px 0;justify-content:center;gap:0}
+  .main-area.nav-collapsed{margin-left:var(--nav-w-sm)!important;max-width:calc(100vw - var(--nav-w-sm))!important}
 }
 @media(max-width:768px){
   :root{--nav-w:160px;--nav-w-sm:44px}
@@ -7427,25 +7430,33 @@ function auditLogPage(){
 
 // ═══════════════════════════════════════
 //  SCRIBBLE PAD (Admin / Super Admin only)
-//  One placard per person under /scribbles/{userId} = {text,updatedAt,updatedBy}.
-//  "Read" parses each line into a suggested task (client, due date, priority,
-//  co-assignees detected) that opens the normal New Task form pre-filled.
-//  Lines turned into tasks are prefixed with ✅ on the placard.
+//  One placard per person under /scribbles/{userId} =
+//    {text, ink:{h, s:[{c,w,p:"x,y,x,y…"}]}, inkReadAt, updatedAt, updatedBy}
+//  Placards can be handwritten (pen / finger / mouse) or typed.
+//  "Read" turns handwriting into text (via the AI key in Settings), then
+//  parses each line into a suggested task that opens the New Task form
+//  pre-filled. Lines turned into tasks are prefixed with ✅.
 // ═══════════════════════════════════════
 let SCRIBBLES={};
-let scribbleUI={sel:LS.get('scribbleSel','all'),onlyNotes:LS.get('scribbleOnlyNotes',false),open:{},saving:{}};
-let _scribbleRef=null,_scribbleTimers={};
+let scribbleUI={selIds:LS.get('scribbleSelIds',[]),onlyNotes:LS.get('scribbleOnlyNotes',false),mode:LS.get('scribbleMode',{}),
+  open:{},saving:{},pen:{color:0,tool:'pen'},reading:{}};
+let _scribbleRef=null,_scribbleTimers={},_scribbleInkTimers={},_scrDrawing={},_scrPenSeen=false,_scrRO=null;
+const SCR_INK_W=1000,SCR_INK_H=560,SCR_COLORS=['#1f2937','#1d4ed8','#dc2626','#15803d'];
 function canScribble(){return !!currentUser&&(currentUser.role==='superadmin'||currentUser.role==='admin');}
 function scribbleAttach(){
   if(_scribbleRef||!canScribble()||_isFile)return;
   _scribbleRef=db.ref('scribbles');
   _scribbleRef.on('value',function(s){
-    SCRIBBLES=s.val()||{};
+    const fresh=s.val()||{};
+    // keep local text/ink for placards with unsaved edits
+    Object.keys(_scribbleTimers).forEach(function(id){if(SCRIBBLES[id])fresh[id]=Object.assign({},fresh[id]||{},{text:SCRIBBLES[id].text});});
+    Object.keys(_scribbleInkTimers).forEach(function(id){if(SCRIBBLES[id])fresh[id]=Object.assign({},fresh[id]||{},{ink:SCRIBBLES[id].ink});});
+    SCRIBBLES=fresh;
     if(curPage!=='scribble')return;
-    // Update placards in place; never overwrite the one being typed in
     Object.keys(SCRIBBLES).forEach(function(id){
       const ta=document.getElementById('scr-ta-'+id);
       if(ta&&document.activeElement!==ta&&!_scribbleTimers[id]&&ta.value!==(SCRIBBLES[id].text||'')){ta.value=SCRIBBLES[id].text||'';scribbleRefreshCard(id);}
+      if(!_scrDrawing[id]&&!_scribbleInkTimers[id])scribbleDrawInk(id);
       const m=document.getElementById('scr-meta-'+id);if(m)m.innerHTML=scribbleMeta(id);
     });
   },function(e){
@@ -7466,24 +7477,197 @@ function scribbleMeta(id){
   const d=new Date(s.updatedAt);
   return 'Saved '+d.toLocaleDateString('en-IN',{day:'numeric',month:'short'})+' '+d.toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'})+(by?' · '+escHtml(shortName(by.name)):'');
 }
+function _scrSetMeta(id){const m=document.getElementById('scr-meta-'+id);if(m)m.innerHTML=scribbleMeta(id);}
 function scribbleInput(id,el){
-  scribbleUI.saving[id]=true;
-  const m=document.getElementById('scr-meta-'+id);if(m)m.innerHTML=scribbleMeta(id);
+  SCRIBBLES[id]=Object.assign({},SCRIBBLES[id]||{},{text:el.value});
+  scribbleUI.saving[id]=true;_scrSetMeta(id);
   clearTimeout(_scribbleTimers[id]);
-  const text=el.value;
-  _scribbleTimers[id]=setTimeout(function(){
-    delete _scribbleTimers[id];
-    scribbleSave(id,text);
-  },700);
+  _scribbleTimers[id]=setTimeout(function(){delete _scribbleTimers[id];scribbleSave(id,(SCRIBBLES[id]||{}).text||'');},700);
   if(scribbleUI.open[id])scribbleRefreshCard(id);
 }
+function _scrWrite(id,patch){
+  SCRIBBLES[id]=Object.assign({},SCRIBBLES[id]||{},patch,{updatedAt:Date.now(),updatedBy:currentUser.id});
+  scribbleUI.saving[id]=true;_scrSetMeta(id);
+  const p=_isFile?Promise.resolve():db.ref('scribbles/'+id).update(Object.assign({},patch,{updatedAt:firebase.database.ServerValue.TIMESTAMP,updatedBy:currentUser.id}));
+  return p.then(function(){delete scribbleUI.saving[id];_scrSetMeta(id);})
+    .catch(function(e){delete scribbleUI.saving[id];_scrSetMeta(id);toast('⚠ Scribble not saved: '+(e&&e.code==='PERMISSION_DENIED'?'permission denied':(e&&e.message||'error')));});
+}
 function scribbleSave(id,text){
-  SCRIBBLES[id]=Object.assign({},SCRIBBLES[id]||{},{text:text,updatedAt:Date.now(),updatedBy:currentUser.id});
-  const p=_isFile?Promise.resolve():db.ref('scribbles/'+id).update({text:text,updatedAt:firebase.database.ServerValue.TIMESTAMP,updatedBy:currentUser.id});
-  return p.then(function(){delete scribbleUI.saving[id];const m=document.getElementById('scr-meta-'+id);if(m)m.innerHTML=scribbleMeta(id);})
-    .catch(function(e){delete scribbleUI.saving[id];toast('⚠ Scribble not saved: '+(e&&e.code==='PERMISSION_DENIED'?'permission denied':(e&&e.message||'error')));});
+  const ta=document.getElementById('scr-ta-'+id);
+  if(ta&&document.activeElement!==ta&&ta.value!==text)ta.value=text;
+  return _scrWrite(id,{text:text});
 }
 function scribbleText(id){const ta=document.getElementById('scr-ta-'+id);return ta?ta.value:((SCRIBBLES[id]&&SCRIBBLES[id].text)||'');}
+
+// ── Handwriting (ink) ───────────────────────────────────
+function _scrInk(id){const s=SCRIBBLES[id]||{};const ink=s.ink||{};return {h:ink.h||SCR_INK_H,s:Array.isArray(ink.s)?ink.s.filter(Boolean):[]};}
+function _scrInkSaveSoon(id){
+  scribbleUI.saving[id]=true;_scrSetMeta(id);
+  clearTimeout(_scribbleInkTimers[id]);
+  _scribbleInkTimers[id]=setTimeout(function(){delete _scribbleInkTimers[id];_scrWrite(id,{ink:_scrInk(id),inkReadAt:null});},600);
+}
+function _scrPts(p){return (p||'').split(',').map(Number);}
+function _scrStrokePath(ctx,st,k){
+  const a=_scrPts(st.p);if(a.length<2)return;
+  ctx.strokeStyle=SCR_COLORS[st.c]||SCR_COLORS[0];ctx.lineWidth=Math.max(1,(st.w||3)*k);
+  ctx.lineCap='round';ctx.lineJoin='round';ctx.beginPath();
+  ctx.moveTo(a[0]*k,a[1]*k);
+  if(a.length===2){ctx.lineTo(a[0]*k+0.1,a[1]*k+0.1);}
+  for(let i=2;i<a.length-2;i+=2){const mx=(a[i]+a[i+2])/2,my=(a[i+1]+a[i+3])/2;ctx.quadraticCurveTo(a[i]*k,a[i+1]*k,mx*k,my*k);}
+  if(a.length>=4)ctx.lineTo(a[a.length-2]*k,a[a.length-1]*k);
+  ctx.stroke();
+}
+function scribbleDrawInk(id){
+  const cv=document.getElementById('scr-cv-'+id);if(!cv)return;
+  const ink=_scrInk(id);
+  const cssW=cv.parentElement.clientWidth||300;
+  const k=cssW/SCR_INK_W,cssH=Math.round(ink.h*k),dpr=window.devicePixelRatio||1;
+  cv.style.width=cssW+'px';cv.style.height=cssH+'px';
+  if(cv.width!==Math.round(cssW*dpr)||cv.height!==Math.round(cssH*dpr)){cv.width=Math.round(cssW*dpr);cv.height=Math.round(cssH*dpr);}
+  cv.parentElement.style.backgroundSize='100% '+Math.max(8,34*k)+'px';
+  const ctx=cv.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,cssW,cssH);
+  ink.s.forEach(function(st){_scrStrokePath(ctx,st,k);});
+  const live=_scrDrawing[id];if(live&&live.st)_scrStrokePath(ctx,live.st,k);
+  const ph=document.getElementById('scr-ph-'+id);if(ph)ph.style.display=ink.s.length||live?'none':'flex';
+}
+function _scrPos(cv,e){const r=cv.getBoundingClientRect();const k=SCR_INK_W/r.width;return [Math.round((e.clientX-r.left)*k),Math.round((e.clientY-r.top)*k)];}
+function _scrEraseAt(id,x,y){
+  const ink=_scrInk(id);const R=14;let hit=false;
+  ink.s=ink.s.filter(function(st){const a=_scrPts(st.p);for(let i=0;i<a.length;i+=2){if(Math.abs(a[i]-x)<R&&Math.abs(a[i+1]-y)<R){hit=true;return false;}}return true;});
+  if(hit){SCRIBBLES[id]=Object.assign({},SCRIBBLES[id]||{},{ink:ink});scribbleDrawInk(id);_scrInkSaveSoon(id);}
+}
+function scribbleBindCanvas(id){
+  const cv=document.getElementById('scr-cv-'+id);if(!cv||cv._scrBound)return;cv._scrBound=true;
+  cv.addEventListener('pointerdown',function(e){
+    if(e.pointerType==='pen')_scrPenSeen=true;
+    if(e.pointerType==='touch'&&_scrPenSeen)return; // palm rejection once a stylus is used
+    if(e.button>0)return;
+    try{_lastInteraction=Date.now();}catch(_){}
+    e.preventDefault();try{cv.setPointerCapture(e.pointerId);}catch(_){}
+    const p=_scrPos(cv,e);
+    if(scribbleUI.pen.tool==='eraser'){_scrDrawing[id]={erase:true,pid:e.pointerId};_scrEraseAt(id,p[0],p[1]);return;}
+    const w=e.pointerType==='pen'&&e.pressure>0?Math.round((2+e.pressure*3)*10)/10:3;
+    _scrDrawing[id]={pid:e.pointerId,st:{c:scribbleUI.pen.color,w:w,p:p.join(',')},lx:p[0],ly:p[1]};
+    scribbleDrawInk(id);
+  });
+  cv.addEventListener('pointermove',function(e){
+    const d=_scrDrawing[id];if(!d||d.pid!==e.pointerId)return;e.preventDefault();
+    try{_lastInteraction=Date.now();}catch(_){}
+    const evs=e.getCoalescedEvents?e.getCoalescedEvents():[e];
+    evs.forEach(function(ev){
+      const p=_scrPos(cv,ev);
+      if(d.erase){_scrEraseAt(id,p[0],p[1]);return;}
+      if(Math.abs(p[0]-d.lx)+Math.abs(p[1]-d.ly)<2)return;
+      d.st.p+=','+p.join(',');d.lx=p[0];d.ly=p[1];
+    });
+    if(!d.erase)scribbleDrawInk(id);
+  });
+  function end(e){
+    const d=_scrDrawing[id];if(!d||d.pid!==e.pointerId)return;
+    delete _scrDrawing[id];
+    if(d.erase)return;
+    const ink=_scrInk(id);ink.s.push(d.st);
+    // grow the page when writing near the bottom
+    if(d.ly>ink.h-60)ink.h=Math.min(ink.h+280,4000);
+    SCRIBBLES[id]=Object.assign({},SCRIBBLES[id]||{},{ink:ink});
+    scribbleDrawInk(id);_scrInkSaveSoon(id);
+  }
+  cv.addEventListener('pointerup',end);cv.addEventListener('pointercancel',end);
+}
+function scribbleMountAll(){
+  if(curPage!=='scribble')return;
+  if(!_scrRO&&window.ResizeObserver){_scrRO=new ResizeObserver(function(ents){ents.forEach(function(en){const id=en.target.dataset.scr;if(id)scribbleDrawInk(id);});});}
+  document.querySelectorAll('.scr-inkwrap').forEach(function(w){
+    const id=w.dataset.scr;scribbleBindCanvas(id);scribbleDrawInk(id);
+    if(_scrRO&&!w._scrObs){_scrRO.observe(w);w._scrObs=true;}
+  });
+}
+function scribbleUndo(id){const ink=_scrInk(id);if(!ink.s.length)return;ink.s.pop();SCRIBBLES[id]=Object.assign({},SCRIBBLES[id]||{},{ink:ink});scribbleDrawInk(id);_scrInkSaveSoon(id);}
+function scribbleClearInk(id){
+  if(!_scrInk(id).s.length)return;
+  if(!confirm('Clear the handwriting on this placard?'))return;
+  SCRIBBLES[id]=Object.assign({},SCRIBBLES[id]||{},{ink:{h:SCR_INK_H,s:[]}});scribbleDrawInk(id);
+  clearTimeout(_scribbleInkTimers[id]);delete _scribbleInkTimers[id];
+  _scrWrite(id,{ink:null,inkReadAt:null});
+  const b=document.getElementById('scr-inkread-'+id);if(b)b.style.display='none';
+}
+function scribbleMoreSpace(id){const ink=_scrInk(id);ink.h=Math.min(ink.h+280,4000);SCRIBBLES[id]=Object.assign({},SCRIBBLES[id]||{},{ink:ink});scribbleDrawInk(id);_scrInkSaveSoon(id);}
+function scribbleSetPen(tool,color){
+  scribbleUI.pen.tool=tool;if(color!=null)scribbleUI.pen.color=color;
+  document.querySelectorAll('.scr-tool').forEach(function(b){
+    const on=(b.dataset.tool===tool)&&(tool==='eraser'||+b.dataset.c===scribbleUI.pen.color);
+    b.classList.toggle('on',on);
+  });
+}
+function scribbleSetMode(id,m){
+  scribbleUI.mode[id]=m;LS.set('scribbleMode',scribbleUI.mode);
+  const card=document.getElementById('scr-card-'+id);
+  if(card){card.querySelectorAll('.scr-tab').forEach(function(t){t.classList.toggle('on',t.dataset.m===m);});
+    const iw=document.getElementById('scr-inkbox-'+id),tw=document.getElementById('scr-typebox-'+id);
+    if(iw)iw.style.display=m==='ink'?'block':'none';if(tw)tw.style.display=m==='ink'?'none':'block';
+    if(m==='ink')setTimeout(function(){scribbleDrawInk(id);},0);}
+}
+function _scrMode(id){return scribbleUI.mode[id]||'ink';}
+// Render ink to a cropped PNG on white for the AI to read
+function _scrInkPNG(id){
+  const ink=_scrInk(id);if(!ink.s.length)return null;
+  let x0=1e9,y0=1e9,x1=0,y1=0;
+  ink.s.forEach(function(st){const a=_scrPts(st.p);for(let i=0;i<a.length;i+=2){x0=Math.min(x0,a[i]);x1=Math.max(x1,a[i]);y0=Math.min(y0,a[i+1]);y1=Math.max(y1,a[i+1]);}});
+  const pad=20;x0=Math.max(0,x0-pad);y0=Math.max(0,y0-pad);x1+=pad;y1+=pad;
+  const k=Math.min(1.6,1600/Math.max(x1-x0,y1-y0));
+  const c=document.createElement('canvas');c.width=Math.round((x1-x0)*k);c.height=Math.round((y1-y0)*k);
+  const ctx=c.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,c.width,c.height);
+  ctx.translate(-x0*k,-y0*k);
+  ink.s.forEach(function(st){_scrStrokePath(ctx,Object.assign({},st,{w:Math.max(3,st.w||3)}),k);});
+  return c.toDataURL('image/png');
+}
+async function _scrTranscribe(dataUrl){
+  const cfg=AI_CFG||{};
+  if(!cfg.apiKey)throw new Error('AI is not set up. Add an API key in Settings → AI to read handwriting.');
+  const prompt='Transcribe these handwritten office notes exactly as written. Output one note per line, in order, keeping client names, numbers and dates as written. Skip anything crossed out. Output only the transcribed lines — no commentary, no numbering added.';
+  const b64=dataUrl.split(',')[1];const provider=cfg.provider||'openai';let out='';
+  if(provider==='gemini'){
+    const model=cfg.model||'gemini-1.5-flash';
+    const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent?key='+cfg.apiKey,{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({contents:[{role:'user',parts:[{text:prompt},{inline_data:{mime_type:'image/png',data:b64}}]}]})});
+    const j=await r.json();if(j.error)throw new Error(j.error.message||'Gemini error');
+    out=(j.candidates&&j.candidates[0]&&j.candidates[0].content&&j.candidates[0].content.parts||[]).map(function(p){return p.text||'';}).join('');
+  }else if(provider==='claude'){
+    const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json','x-api-key':cfg.apiKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
+      body:JSON.stringify({model:cfg.model||'claude-haiku-4-5',max_tokens:1500,messages:[{role:'user',content:[{type:'image',source:{type:'base64',media_type:'image/png',data:b64}},{type:'text',text:prompt}]}]})});
+    const j=await r.json();if(j.error)throw new Error(j.error.message||'Claude error');
+    out=(j.content||[]).map(function(p){return p.text||'';}).join('');
+  }else{
+    const r=await fetch('https://api.openai.com/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+cfg.apiKey},
+      body:JSON.stringify({model:cfg.model||'gpt-4o-mini',messages:[{role:'user',content:[{type:'text',text:prompt},{type:'image_url',image_url:{url:dataUrl}}]}]})});
+    const j=await r.json();if(j.error)throw new Error(j.error.message||'OpenAI error');
+    out=j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content||'';
+  }
+  return out.replace(/```[a-z]*\n?|```/g,'').split('\n').map(function(l){return l.trim();}).filter(Boolean).join('\n');
+}
+async function scribbleReadInk(id){
+  if(scribbleUI.reading[id])return;
+  const png=_scrInkPNG(id);
+  if(!png){toast('Nothing handwritten on this placard yet');return;}
+  scribbleUI.reading[id]=true;
+  const b=document.getElementById('scr-readbtn-'+id);if(b){b.textContent='⏳ Reading handwriting…';b.disabled=true;}
+  try{
+    const txt=await _scrTranscribe(png);
+    if(!txt)throw new Error('Could not read any text');
+    const cur=scribbleText(id).replace(/\s+$/,'');
+    const next=(cur?cur+'\n':'')+txt;
+    SCRIBBLES[id]=Object.assign({},SCRIBBLES[id]||{},{text:next});
+    const ta=document.getElementById('scr-ta-'+id);if(ta)ta.value=next;
+    await _scrWrite(id,{text:next,inkReadAt:Date.now()});
+    scribbleSetMode(id,'type');
+    scribbleUI.open[id]=true;
+    const box=document.getElementById('scr-read-'+id);if(box){box.style.display='block';box.innerHTML=scribbleItemsHTML(id);}
+    const ib=document.getElementById('scr-inkread-'+id);if(ib)ib.style.display='flex';
+    toast('Handwriting read — check the text, then create tasks');
+  }catch(e){toast('⚠ '+(e.message||'Could not read handwriting'));}
+  scribbleUI.reading[id]=false;
+  if(b){b.disabled=false;b.textContent=scribbleUI.open[id]?'📖 Hide':'📖 Read & make tasks';}
+}
 
 // ── Reading the write-up ────────────────────────────────
 function _scrYMD(d){const z=function(n){return String(n).padStart(2,'0');};return d.getFullYear()+'-'+z(d.getMonth()+1)+'-'+z(d.getDate());}
@@ -7579,6 +7763,9 @@ function scribbleRefreshCard(id){
   if(box&&scribbleUI.open[id])box.innerHTML=scribbleItemsHTML(id);
 }
 function scribbleToggleRead(id){
+  const s=SCRIBBLES[id]||{};
+  // Fresh handwriting is read into text first
+  if(_scrMode(id)==='ink'&&_scrInk(id).s.length&&!s.inkReadAt&&!scribbleUI.open[id]){scribbleReadInk(id);return;}
   scribbleUI.open[id]=!scribbleUI.open[id];
   const box=document.getElementById('scr-read-'+id);
   if(box){box.style.display=scribbleUI.open[id]?'block':'none';if(scribbleUI.open[id])box.innerHTML=scribbleItemsHTML(id);}
@@ -7609,14 +7796,13 @@ function scribbleAfterCreate(taskId){
   // Continue "Create all" with the next line still on the pad
   const queue=link.queue||[];
   if(queue.length){
-    let tries=0;
-    (function next(){
-      if(modalState){if(++tries<25)setTimeout(next,400);return;}
+    setTimeout(function(){
+      if(modalState)return;
       const items=scribbleParse(link.userId);
-      let nx=null,rest=[];
-      for(let q=0;q<queue.length;q++){const f=items.find(function(x){return x.raw===queue[q];});if(f){nx=f;rest=queue.slice(q+1);break;}}
-      if(nx){toast('Next scribble item ('+(rest.length+1)+' left)');_scribbleOpenTaskForm(link.userId,nx,rest);}
-    })();
+      let next=null,rest=[];
+      for(let q=0;q<queue.length;q++){const f=items.find(function(x){return x.raw===queue[q];});if(f){next=f;rest=queue.slice(q+1);break;}}
+      if(next){toast('Next scribble item ('+(rest.length+1)+' left)');_scribbleOpenTaskForm(link.userId,next,rest);}
+    },700);
   }
 }
 function scribbleClearDone(id){
@@ -7626,63 +7812,183 @@ function scribbleClearDone(id){
   const ta=document.getElementById('scr-ta-'+id);if(ta)ta.value=kept.join('\n');
   scribbleSave(id,kept.join('\n'));scribbleRefreshCard(id);toast('Cleared converted lines');
 }
-function scribbleSetSel(v){scribbleUI.sel=v;LS.set('scribbleSel',v);render();}
+
+// ── People picker (search + multi-select) ───────────────
+function _scrSelSet(ids){
+  scribbleUI.selIds=ids.filter(function(v,i,a){return a.indexOf(v)===i;});
+  LS.set('scribbleSelIds',scribbleUI.selIds);
+  document.querySelectorAll('.scr-prow').forEach(function(r){const cb=r.querySelector('input');if(cb)cb.checked=scribbleUI.selIds.indexOf(r.dataset.uid)>=0;});
+  document.querySelectorAll('.scr-drow').forEach(function(r){
+    const ids=scribblePeople().filter(function(u){return scribbleUserDepts(u).indexOf(r.dataset.did)>=0;}).map(function(u){return u.id;});
+    const cb=r.querySelector('input');if(cb)cb.checked=ids.length&&ids.every(function(x){return scribbleUI.selIds.indexOf(x)>=0;});
+  });
+  const ch=document.getElementById('scr-chips');if(ch)ch.innerHTML=scribbleChipsHTML();
+  const cnt=document.getElementById('scr-selcount');if(cnt)cnt.textContent=scribbleUI.selIds.length?scribbleUI.selIds.length+' selected':'Everyone';
+  scribbleRenderBody();
+}
+function scribbleTogglePerson(uid){
+  const s=scribbleUI.selIds.slice();const i=s.indexOf(uid);
+  if(i>=0)s.splice(i,1);else s.push(uid);
+  _scrSelSet(s);
+}
+function scribbleToggleDept(did){
+  const ids=scribblePeople().filter(function(u){return scribbleUserDepts(u).indexOf(did)>=0;}).map(function(u){return u.id;});
+  const all=ids.every(function(x){return scribbleUI.selIds.indexOf(x)>=0;});
+  _scrSelSet(all?scribbleUI.selIds.filter(function(x){return ids.indexOf(x)<0;}):scribbleUI.selIds.concat(ids));
+}
+function scribbleSelectVisible(){
+  const ids=[];document.querySelectorAll('.scr-prow').forEach(function(r){if(r.style.display!=='none')ids.push(r.dataset.uid);});
+  _scrSelSet(scribbleUI.selIds.concat(ids));
+}
+function scribblePickerFilter(q){
+  q=(q||'').toLowerCase().trim();
+  scribblePickerOpen(true);
+  const shown={};
+  document.querySelectorAll('.scr-prow').forEach(function(r){
+    const ok=!q||r.dataset.name.indexOf(q)>=0;r.style.display=ok?'flex':'none';
+    if(ok)shown[r.dataset.grp]=1;
+  });
+  document.querySelectorAll('.scr-drow').forEach(function(r){
+    const dn=(r.dataset.dname||'');r.style.display=(shown[r.dataset.grp]||(q&&dn.indexOf(q)>=0))?'flex':'none';
+    if(q&&dn.indexOf(q)>=0)document.querySelectorAll('.scr-prow[data-grp="'+r.dataset.grp+'"]').forEach(function(p){p.style.display='flex';});
+  });
+}
+function scribblePickerOpen(on){
+  const l=document.getElementById('scr-list');if(l)l.style.display=on?'block':'none';
+  if(on&&!window._scrOutside){
+    window._scrOutside=true;
+    document.addEventListener('pointerdown',function(e){
+      const p=document.getElementById('scr-picker');
+      if(p&&!p.contains(e.target))scribblePickerOpen(false);
+    });
+  }
+}
+function scribbleChipsHTML(){
+  if(!scribbleUI.selIds.length)return '';
+  return scribbleUI.selIds.map(function(id){const u=getUser(id);if(!u)return '';
+    return '<span class="scr-pchip">'+escHtml(u.name)+'<span onclick="scribbleTogglePerson(\''+id+'\')" title="Remove">✕</span></span>';}).join('')
+    +'<span class="scr-pchip scr-pclear" onclick="_scrSelSet([])">Clear all</span>';
+}
+function scribblePickerHTML(people){
+  const row=function(u,grp){
+    const d=getDept(scribbleUserDepts(u)[0]);
+    return '<label class="scr-prow" data-uid="'+u.id+'" data-grp="'+grp+'" data-name="'+escHtml((u.name+' '+(d?d.name:'')).toLowerCase())+'">'
+      +'<input type="checkbox"'+(scribbleUI.selIds.indexOf(u.id)>=0?' checked':'')+' onchange="scribbleTogglePerson(\''+u.id+'\')">'
+      +'<span class="avatar '+avClass(u.id)+'" style="width:22px;height:22px;font-size:9px;flex-shrink:0">'+initials(u.name)+'</span>'
+      +'<span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+escHtml(u.name)+'</span></label>';
+  };
+  let html='';
+  DEPTS.forEach(function(d){
+    const ps=people.filter(function(u){return scribbleUserDepts(u)[0]===d.id;});if(!ps.length)return;
+    const allIds=people.filter(function(u){return scribbleUserDepts(u).indexOf(d.id)>=0;}).map(function(u){return u.id;});
+    const all=allIds.every(function(x){return scribbleUI.selIds.indexOf(x)>=0;});
+    html+='<label class="scr-drow" data-did="'+d.id+'" data-grp="'+d.id+'" data-dname="'+escHtml(d.name.toLowerCase())+'"><input type="checkbox"'+(all?' checked':'')+' onchange="scribbleToggleDept(\''+d.id+'\')"> '+escHtml(d.name)+' <span style="font-weight:400;color:var(--text3)">· all '+allIds.length+'</span></label>'
+      +ps.map(function(u){return row(u,d.id);}).join('');
+  });
+  const rest=people.filter(function(u){const f=scribbleUserDepts(u)[0];return !f||!getDept(f);});
+  if(rest.length)html+='<div class="scr-drow" data-grp="none" data-dname="no department" style="cursor:default">No department</div>'+rest.map(function(u){return row(u,'none');}).join('');
+  return '<div id="scr-picker" style="position:relative;flex:1;min-width:240px;max-width:420px">'
+    +'<div style="position:relative"><input id="scr-search" class="form-input" autocomplete="off" placeholder="🔍 Search employees or department…" oninput="scribblePickerFilter(this.value)" onfocus="scribblePickerOpen(true)" style="padding-right:84px">'
+    +'<span id="scr-selcount" style="position:absolute;right:10px;top:50%;transform:translateY(-50%);font-size:11px;color:var(--text3);pointer-events:none">'+(scribbleUI.selIds.length?scribbleUI.selIds.length+' selected':'Everyone')+'</span></div>'
+    +'<div id="scr-list" class="scr-list" style="display:none">'
+      +'<div style="display:flex;gap:6px;padding:6px 8px;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--bg2);z-index:1">'
+        +'<button class="btn btn-ghost btn-xs" onclick="scribbleSelectVisible()">Select shown</button>'
+        +'<button class="btn btn-ghost btn-xs" onclick="_scrSelSet([])">Show everyone</button>'
+        +'<button class="btn btn-primary btn-xs" style="margin-left:auto" onclick="scribblePickerOpen(false)">Done</button></div>'
+      +html+'</div></div>';
+}
 
 function scribblePlacard(u,big){
   const s=SCRIBBLES[u.id]||{};
   const dept=getDept(scribbleUserDepts(u)[0]);
   const open=!!scribbleUI.open[u.id];
+  const mode=_scrMode(u.id);
+  const hasInk=_scrInk(u.id).s.length>0;
   const pending=(s.text||'').split('\n').filter(function(l){const t=l.trim();return t&&!/^✅/.test(t);}).length;
-  return '<div class="scr-card">'
+  const dot='<span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--amber);margin-left:4px;vertical-align:middle"></span>';
+  return '<div class="scr-card" id="scr-card-'+u.id+'">'
     +'<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">'
       +'<div class="avatar '+avClass(u.id)+'" style="width:28px;height:28px;font-size:10px;flex-shrink:0">'+initials(u.name)+'</div>'
-      +'<div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:600;cursor:pointer" onclick="scribbleSetSel(\'u:'+u.id+'\')">'+escHtml(u.name)+'</div>'
+      +'<div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:600;cursor:pointer" onclick="_scrSelSet([\''+u.id+'\'])" title="Open only this placard">'+escHtml(u.name)+'</div>'
       +'<div style="font-size:10px;color:var(--text3)">'+(dept?escHtml(dept.name):'—')+' · <span id="scr-meta-'+u.id+'">'+scribbleMeta(u.id)+'</span></div></div>'
-      +(pending?'<span class="nav-badge" style="position:static">'+pending+'</span>':'')
+      +(pending?'<span class="nav-badge" style="position:static" title="Open lines">'+pending+'</span>':'')
     +'</div>'
-    +'<textarea id="scr-ta-'+u.id+'" class="scr-paper" style="min-height:'+(big?'340px':'150px')+'" placeholder="Scribble for '+escHtml(shortName(u.name))+'… one item per line&#10;e.g. Ratan Industries GSTR-3B by Friday urgent" oninput="scribbleInput(\''+u.id+'\',this)">'+escHtml(s.text||'')+'</textarea>'
+    +'<div class="scr-tabs"><span class="scr-tab'+(mode==='ink'?' on':'')+'" data-m="ink" onclick="scribbleSetMode(\''+u.id+'\',\'ink\')">✍️ Write'+(hasInk&&mode!=='ink'?dot:'')+'</span>'
+      +'<span class="scr-tab'+(mode!=='ink'?' on':'')+'" data-m="type" onclick="scribbleSetMode(\''+u.id+'\',\'type\')">⌨️ Type'+((s.text||'').trim()&&mode==='ink'?dot:'')+'</span></div>'
+    // handwriting
+    +'<div id="scr-inkbox-'+u.id+'" style="display:'+(mode==='ink'?'block':'none')+'">'
+      +'<div class="scr-inkwrap" data-scr="'+u.id+'"><canvas id="scr-cv-'+u.id+'" class="scr-cv"></canvas>'
+        +'<div id="scr-ph-'+u.id+'" class="scr-ph">Write here with a pen, finger or mouse</div></div>'
+      +'<div style="display:flex;gap:4px;margin-top:6px;align-items:center;flex-wrap:wrap">'
+        +SCR_COLORS.map(function(c,i){return '<button class="scr-tool'+(scribbleUI.pen.tool==='pen'&&scribbleUI.pen.color===i?' on':'')+'" data-tool="pen" data-c="'+i+'" onclick="scribbleSetPen(\'pen\','+i+')" title="Pen"><span style="display:block;width:12px;height:12px;border-radius:50%;background:'+c+'"></span></button>';}).join('')
+        +'<button class="scr-tool'+(scribbleUI.pen.tool==='eraser'?' on':'')+'" data-tool="eraser" onclick="scribbleSetPen(\'eraser\')" title="Eraser (removes a stroke)">⌫</button>'
+        +'<button class="scr-tool" onclick="scribbleUndo(\''+u.id+'\')" title="Undo">↶</button>'
+        +'<button class="scr-tool" onclick="scribbleMoreSpace(\''+u.id+'\')" title="More space">＋</button>'
+        +'<button class="scr-tool" style="margin-left:auto;width:auto;padding:0 8px;font-size:11px" onclick="scribbleClearInk(\''+u.id+'\')">Clear</button>'
+      +'</div>'
+      +'<div id="scr-inkread-'+u.id+'" style="display:'+(hasInk&&s.inkReadAt?'flex':'none')+';align-items:center;gap:6px;margin-top:6px;font-size:11px;color:var(--text3)">✓ Already read into typed notes · <a style="cursor:pointer;color:var(--accent)" onclick="scribbleClearInk(\''+u.id+'\')">clear handwriting</a></div>'
+    +'</div>'
+    // typing
+    +'<div id="scr-typebox-'+u.id+'" style="display:'+(mode==='ink'?'none':'block')+'">'
+      +'<textarea id="scr-ta-'+u.id+'" class="scr-paper" style="min-height:'+(big?'340px':'170px')+'" placeholder="Type for '+escHtml(shortName(u.name))+'… one item per line&#10;e.g. Ratan Industries GSTR-3B by Friday urgent" oninput="scribbleInput(\''+u.id+'\',this)">'+escHtml(s.text||'')+'</textarea>'
+    +'</div>'
     +'<div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">'
       +'<button class="btn btn-ghost btn-xs" id="scr-readbtn-'+u.id+'" onclick="scribbleToggleRead(\''+u.id+'\')">'+(open?'📖 Hide':'📖 Read & make tasks')+'</button>'
-      +'<button class="btn btn-ghost btn-xs" onclick="scribbleClearDone(\''+u.id+'\')" title="Remove lines already turned into tasks">🧹 Clear ✅</button>'
+      +'<button class="btn btn-ghost btn-xs" onclick="scribbleClearDone(\''+u.id+'\')" title="Remove typed lines already turned into tasks">🧹 Clear ✅</button>'
     +'</div>'
     +'<div id="scr-read-'+u.id+'" style="display:'+(open?'block':'none')+';margin-top:8px;border-top:1px dashed var(--border);padding-top:6px">'+(open?scribbleItemsHTML(u.id):'')+'</div>'
   +'</div>';
 }
+function scribbleBodyHTML(){
+  const people=scribblePeople();
+  const sel=scribbleUI.selIds.filter(function(id){return people.some(function(u){return u.id===id;});});
+  let list=sel.length?people.filter(function(u){return sel.indexOf(u.id)>=0;}):people;
+  if(scribbleUI.onlyNotes&&sel.length!==1)list=list.filter(function(u){const s=SCRIBBLES[u.id]||{};return (s.text||'').trim()||(s.ink&&s.ink.s&&s.ink.s.length);});
+  const single=list.length===1;
+  return list.length?'<div class="scr-grid"'+(single?' style="grid-template-columns:1fr;max-width:820px"':'')+'>'+list.map(function(u){return scribblePlacard(u,single);}).join('')+'</div>'
+    :'<div style="text-align:center;padding:3rem;color:var(--text3)">No placards to show.</div>';
+}
+function scribbleRenderBody(){
+  const b=document.getElementById('scr-body');if(!b)return;
+  b.innerHTML=scribbleBodyHTML();setTimeout(scribbleMountAll,0);
+}
 function scribblePage(){
   scribbleAttach();
+  setTimeout(scribbleMountAll,0);
   const people=scribblePeople();
-  const sel=scribbleUI.sel||'all';
-  let list=people;
-  if(sel.indexOf('u:')===0)list=people.filter(function(u){return u.id===sel.slice(2);});
-  else if(sel.indexOf('d:')===0)list=people.filter(function(u){return scribbleUserDepts(u).indexOf(sel.slice(2))>=0;});
-  if(scribbleUI.onlyNotes&&sel.indexOf('u:')!==0)list=list.filter(function(u){return ((SCRIBBLES[u.id]&&SCRIBBLES[u.id].text)||'').trim();});
-  const single=sel.indexOf('u:')===0;
-  const noDept=people.filter(function(u){return !scribbleUserDepts(u).length;});
-  let opts='<option value="all"'+(sel==='all'?' selected':'')+'>Everyone ('+people.length+')</option>';
-  DEPTS.forEach(function(d){
-    const ps=people.filter(function(u){return scribbleUserDepts(u).indexOf(d.id)>=0;});if(!ps.length)return;
-    opts+='<optgroup label="'+escHtml(d.name)+'"><option value="d:'+d.id+'"'+(sel==='d:'+d.id?' selected':'')+'>All in '+escHtml(d.name)+'</option>'
-      +ps.map(function(u){return '<option value="u:'+u.id+'"'+(sel==='u:'+u.id?' selected':'')+'>'+escHtml(u.name)+'</option>';}).join('')+'</optgroup>';
-  });
-  if(noDept.length)opts+='<optgroup label="No department">'+noDept.map(function(u){return '<option value="u:'+u.id+'"'+(sel==='u:'+u.id?' selected':'')+'>'+escHtml(u.name)+'</option>';}).join('')+'</optgroup>';
   return '<style>'
-    +'.scr-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}'
-    +'.scr-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--r2);padding:12px;border-top:3px solid var(--amber)}'
+    +'.scr-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}'
+    +'.scr-card{background:var(--bg2);border:1px solid var(--border);border-radius:var(--r2);padding:12px;border-top:3px solid var(--amber);min-width:0}'
     +'.scr-paper{width:100%;box-sizing:border-box;resize:vertical;font-family:var(--font);font-size:13px;line-height:24px;color:var(--text);background:var(--bg3);border:1px solid var(--border);border-radius:var(--r);padding:0 10px;'
       +'background-image:repeating-linear-gradient(to bottom,transparent 0,transparent 23px,rgba(127,127,127,.18) 23px,rgba(127,127,127,.18) 24px);background-attachment:local;outline:none}'
     +'.scr-paper:focus{border-color:var(--amber)}'
+    +'.scr-inkwrap{position:relative;width:100%;border:1px solid var(--border);border-radius:var(--r);overflow:hidden;background-color:#fffdf5;'
+      +'background-image:linear-gradient(to bottom,transparent calc(100% - 1px),rgba(70,110,180,.22) calc(100% - 1px))}'
+    +'.scr-cv{display:block;touch-action:none;cursor:crosshair}'
+    +'.scr-ph{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#9ca3af;font-size:12px;pointer-events:none}'
+    +'.scr-tabs{display:flex;gap:4px;margin-bottom:6px}'
+    +'.scr-tab{font-size:11px;padding:3px 10px;border-radius:99px;border:1px solid var(--border);color:var(--text3);cursor:pointer;user-select:none}'
+    +'.scr-tab.on{background:var(--amber);border-color:var(--amber);color:#1a1a1a;font-weight:600}'
+    +'.scr-tool{width:28px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:var(--r);border:1px solid var(--border);background:var(--bg3);color:var(--text2);cursor:pointer;font-size:14px;padding:0}'
+    +'.scr-tool.on{border-color:var(--amber);box-shadow:0 0 0 2px rgba(245,166,35,.35)}'
     +'.scr-item{display:flex;align-items:flex-start;gap:8px;padding:7px 6px;border-radius:var(--r);background:var(--bg3);margin-bottom:5px}'
     +'.scr-chip{font-size:10px;padding:1px 7px;border-radius:99px;border:1px solid var(--border);color:var(--text2);white-space:nowrap}'
+    +'.scr-list{position:absolute;top:calc(100% + 4px);left:0;right:0;max-height:360px;overflow-y:auto;background:var(--bg2);border:1px solid var(--border);border-radius:var(--r2);box-shadow:0 8px 24px var(--shadow);z-index:60}'
+    +'.scr-prow,.scr-drow{display:flex;align-items:center;gap:8px;padding:6px 10px;cursor:pointer;font-size:12.5px}'
+    +'.scr-prow:hover,.scr-drow:hover{background:var(--bg3)}'
+    +'.scr-drow{font-size:11px;font-weight:700;color:var(--text2);text-transform:uppercase;letter-spacing:.3px;background:var(--bg3);margin-top:2px}'
+    +'.scr-pchip{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;padding:3px 6px 3px 10px;border-radius:99px;background:var(--bg3);border:1px solid var(--border);color:var(--text)}'
+    +'.scr-pchip span{cursor:pointer;color:var(--text3);padding:0 3px}.scr-pchip span:hover{color:var(--red)}'
+    +'.scr-pclear{cursor:pointer;color:var(--text3);padding:3px 10px}'
     +'</style>'
     +'<div class="page-header"><div class="page-title">✏️ Scribble Pad</div></div>'
-    +'<div class="page-sub">Private jottings per person — visible only to admins. Use “Read & make tasks” to turn lines into tasks.</div>'
-    +'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px">'
-      +'<select class="form-select" style="max-width:280px" onchange="scribbleSetSel(this.value)">'+opts+'</select>'
-      +(single?'<button class="btn btn-ghost btn-sm" onclick="scribbleSetSel(\'all\')">← All placards</button>'
-        :'<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text2);cursor:pointer"><input type="checkbox"'+(scribbleUI.onlyNotes?' checked':'')+' onchange="scribbleUI.onlyNotes=this.checked;LS.set(\'scribbleOnlyNotes\',this.checked);render()"> Only placards with notes</label>')
+    +'<div class="page-sub">Private placards per person — visible only to admins. Write by hand or type, then “Read & make tasks”.</div>'
+    +'<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">'
+      +scribblePickerHTML(people)
+      +'<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text2);cursor:pointer"><input type="checkbox"'+(scribbleUI.onlyNotes?' checked':'')+' onchange="scribbleUI.onlyNotes=this.checked;LS.set(\'scribbleOnlyNotes\',this.checked);scribbleRenderBody()"> Only placards with notes</label>'
     +'</div>'
-    +(list.length?'<div class="scr-grid"'+(single?' style="grid-template-columns:1fr;max-width:760px"':'')+'>'+list.map(function(u){return scribblePlacard(u,single);}).join('')+'</div>'
-      :'<div style="text-align:center;padding:3rem;color:var(--text3)">No placards to show.</div>');
+    +'<div id="scr-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px">'+scribbleChipsHTML()+'</div>'
+    +'<div id="scr-body">'+scribbleBodyHTML()+'</div>';
 }
 
 function pageHTML(){

@@ -2689,8 +2689,19 @@ async function fbAuthUpdatePassword(userId, newPinHash){
 }
 
 
-function showForgotPassword(){
-  alert('To reset your password, please contact your administrator.\n\nAdmin can set a new password from Settings → Client Portal Users.');
+async function showForgotPassword(){
+  const email=(document.getElementById('login-email')?.value||loginEmail||'').trim().toLowerCase();
+  if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)){loginError='Type your email above, then tap Forgot password.';renderLogin();return;}
+  loginEmail=email;loginError='';
+  try{ await auth.sendPasswordResetEmail(email); }
+  catch(e){
+    if(e.code==='auth/network-request-failed'||e.code==='auth/too-many-requests'){
+      loginError=e.code==='auth/too-many-requests'?'Too many attempts. Please wait and try again.':'Network error. Check your connection.';
+      renderLogin();return;
+    }
+    // Any other answer (such as no account) gets the same message, so this can't be used to find out who has an account.
+  }
+  alert('If '+email+' has an account, a link to set a new password is on its way to that inbox. Check spam too.\n\nNo email? Contact your administrator.');
 }
 
 
@@ -6965,6 +6976,12 @@ function renderLogin(){
   bindLoginHandlers();
 }
 
+// The One RB Shah app opens TaskHub with ?as=client or ?as=staff. It only changes the wording here:
+// what a person can see still comes from their own user record.
+function loginAs(){
+  const as=new URLSearchParams(location.search).get('as');
+  return as==='client'||as==='staff'?as:'';
+}
 function loginPageHTML(){
   const firm=FIRMS.length>0?FIRMS.find(f=>f.active)||FIRMS[0]:null;
   const logo=firm?.logo_url||firm?.logo||'';
@@ -6974,6 +6991,7 @@ function loginPageHTML(){
       ${logo?`<div style="text-align:center;margin-bottom:12px"><img src="${logo}" style="max-height:56px;max-width:160px;object-fit:contain"/></div>`:''}
       <div class="login-logo">TaskHub <span style="font-size:14px;font-weight:400;color:var(--text3)">by RB</span></div>
       <div class="login-firm">${firmName}</div>
+      ${loginAs()?`<div style="text-align:center;margin-top:12px;font-size:15px;font-weight:600">${loginAs()==='client'?'Client sign in':'Staff sign in'}</div>`:''}
       ${loginError?`<div class="login-error">${loginError}</div>`:''}
       <div class="form-row" style="margin-top:18px">
         <label class="form-label">Email</label>
@@ -6994,6 +7012,7 @@ function loginPageHTML(){
       <div style="text-align:center;margin-top:14px">
         <button onclick="showForgotPassword()" style="background:none;border:none;cursor:pointer;font-size:12px;color:var(--accent);text-decoration:underline">Forgot password?</button>
       </div>
+      ${loginAs()?`<div style="text-align:center;margin-top:14px"><a href="/app/" style="font-size:12px;color:var(--text2)">← Back to One RB Shah</a></div>`:''}
 
     </div>
   </div>`;
@@ -7089,91 +7108,33 @@ async function doEmailLogin(){
   const realEmail=rawInput;
   const emailKey=btoa(realEmail).replace(/[^a-zA-Z0-9]/g,'_');
 
-  // Helper: SHA-256 hash of password (one-way, for storage only — not recoverable)
-  async function hashPass(pass){
-    try{
-      const enc=new TextEncoder();
-      const buf=await crypto.subtle.digest('SHA-256',enc.encode(pass));
-      return Array.from(new Uint8Array(buf)).map(function(b){return b.toString(16).padStart(2,'0');}).join('');
-    }catch(e){return null;}
-  }
-  // Helper: record hashed password in client_activations (admin reference only)
-  function recordPass(pass){
-    db.ref('client_activations/'+emailKey).once('value').then(async function(s){
-      if(s.val()&&s.val().userId){
-        const h=await hashPass(pass);
-        if(h) db.ref('client_activations/'+emailKey).update({currentPassHash:h}).catch(function(){});
-      }
-    }).catch(function(){});
-  }
-
+  let cred=null;
   try {
-    // ── Normal sign-in ──────────────────────────────────────────────────
-    var cred=await auth.signInWithEmailAndPassword(realEmail,password);
-    recordPass(password);
-    await finishLogin(cred,realEmail);
-
+    cred=await auth.signInWithEmailAndPassword(realEmail,password);
   } catch(e){
-    loginLoading=false;
-
-    if(e.code==='auth/user-not-found'){
-      // No Firebase Auth account — first login, create using admin-set tempPass
-      try{
-        var actSnap=await db.ref('client_activations/'+emailKey).once('value').catch(function(){return null;});
-        var actVal=actSnap&&actSnap.val?actSnap.val():null;
-        if(!actVal||!actVal.userId){
-          loginError='No account found for this email. Contact your admin.';renderLogin();return;
-        }
-        var activatePass=actVal.tempPass||password;
-        try{
-          var cred2=await auth.createUserWithEmailAndPassword(realEmail,activatePass);
-          hashPass(activatePass).then(function(h){if(h)db.ref('client_activations/'+emailKey).update({currentPassHash:h}).catch(function(){});});
-          toast('✓ Account activated. You are now logged in.');
-          await finishLogin(cred2,realEmail);
-        }catch(ce){
-          if(ce.code==='auth/email-already-in-use'){
-            // Account exists in Firebase Auth but we got user-not-found — try tempPass sign-in
-            try{
-              var cred3=await auth.signInWithEmailAndPassword(realEmail,actVal.tempPass);
-              hashPass(actVal.tempPass).then(function(h){if(h)db.ref('client_activations/'+emailKey).update({currentPassHash:h}).catch(function(){});});
-              await finishLogin(cred3,realEmail);
-            }catch(_){
-              loginError='Incorrect password. Contact your admin to reset it.';renderLogin();
-            }
-          } else {
-            loginError='Could not activate account: '+ce.message;renderLogin();
-          }
-        }
-      }catch(qe){loginError='Login error: '+qe.message;renderLogin();}
-
-    } else if(e.code==='auth/wrong-password'||e.code==='auth/invalid-credential'){
-      // Wrong password — check if admin set a new tempPass
-      try{
-        var actSnap2=await db.ref('client_activations/'+emailKey).once('value').catch(function(){return null;});
-        var actVal2=actSnap2&&actSnap2.val?actSnap2.val():null;
-        if(actVal2&&actVal2.tempPass&&actVal2.tempPass!==password){
-          // Try the admin-set password
-          try{
-            var cred4=await auth.signInWithEmailAndPassword(realEmail,actVal2.tempPass);
-            hashPass(actVal2.tempPass).then(function(h){if(h)db.ref('client_activations/'+emailKey).update({currentPassHash:h}).catch(function(){});});
-            toast('✓ Logged in with admin-set password.');
-            await finishLogin(cred4,realEmail);
-            return;
-          }catch(_){}
-        }
-      }catch(_){}
-      loginError='Incorrect password. Contact your admin to reset it.';renderLogin();
-
-    } else if(e.code==='auth/invalid-email'){
-      loginError='Invalid email address.';renderLogin();
-    } else if(e.code==='auth/too-many-requests'){
-      loginError='Too many attempts. Please wait and try again.';renderLogin();
-    } else if(e.code==='auth/network-request-failed'){
-      loginError='Network error. Check your connection.';renderLogin();
-    } else {
-      loginError='Sign in failed: '+(e.code||e.message);renderLogin();
+    if(e.code==='auth/user-not-found'||e.code==='auth/wrong-password'||e.code==='auth/invalid-credential'||e.code==='auth/invalid-login-credentials'){
+      cred=await activateClientLogin(realEmail,emailKey,password);
+      if(!cred) loginError='Incorrect email or password. Use Forgot password, or contact your admin.';
     }
+    else if(e.code==='auth/invalid-email') loginError='Invalid email address.';
+    else if(e.code==='auth/too-many-requests') loginError='Too many attempts. Please wait and try again.';
+    else if(e.code==='auth/network-request-failed') loginError='Network error. Check your connection.';
+    else loginError='Sign in failed: '+(e.code||e.message);
   }
+  if(!cred){loginLoading=false;renderLogin();return;}
+  // Firebase holds the password, so nothing else should. Clears what older versions stored.
+  db.ref('client_activations/'+emailKey).update({tempPass:null,currentPassHash:null}).catch(function(){});
+  try{ await finishLogin(cred,realEmail); }
+  catch(e){ loginLoading=false;loginError='Login error: '+e.message;renderLogin(); }
+}
+// First login of a client added by an older version, whose account was not created at the time.
+// The typed password must be the one the admin gave them.
+async function activateClientLogin(email,emailKey,password){
+  try{
+    const act=(await db.ref('client_activations/'+emailKey).once('value')).val();
+    if(!act||!act.userId||!act.tempPass||act.tempPass!==password) return null;
+    return await auth.createUserWithEmailAndPassword(email,password);
+  }catch(_){ return null; }
 }
 // Legacy alias
 async function attemptPinLogin(){ await doEmailLogin(); }
@@ -12121,22 +12082,34 @@ async function addManualTime(){
 }
 
 // ── Users ──
+// Creates a client's sign-in account with this password, leaving the admin signed in.
+// Returns 'created', or 'exists' if the email already has an account.
+async function createClientAuth(email,pwd){
+  const app2=firebase.initializeApp(firebase.app().options,'client_'+Date.now()+Math.random());
+  try{
+    const a2=app2.auth();
+    await a2.setPersistence(firebase.auth.Auth.Persistence.NONE);
+    await a2.createUserWithEmailAndPassword(email,pwd);
+    await a2.signOut().catch(function(){});
+    return 'created';
+  }catch(e){
+    if(e.code==='auth/email-already-in-use') return 'exists';
+    throw e;
+  }finally{ try{app2.delete();}catch(_){} }
+}
+// Older versions kept client passwords in the database until first login. This creates the accounts
+// they were waiting for and removes the stored copies. Anything that fails is left for next time.
 async function backfillClientActivations(){
-  const clientUsers=USERS.filter(u=>u.role==='client'&&u.email);
-  for(const u of clientUsers){
+  for(const u of USERS.filter(u=>u.role==='client'&&u.email)){
+    const ref=db.ref('client_activations/'+btoa(u.email).replace(/[^a-zA-Z0-9]/g,'_'));
     try{
-      var emailKey=btoa(u.email).replace(/[^a-zA-Z0-9]/g,'_');
-      var snap=await db.ref('client_activations/'+emailKey).once('value');
-      if(!snap.val()){
-        // No activation record - create one so this user can log in
-        var tempPass=u.pendingPasswordReset||('Client@'+Math.random().toString(36).slice(2,8));
-        await db.ref('client_activations/'+emailKey).set({userId:u.id,email:u.email,tempPass,backfilled:true,createdAt:today()});
-        // Also set pendingPasswordReset on the user record if not already set
-        if(!u.pendingPasswordReset){
-          await fbUpd('users/'+u.id,{pendingPasswordReset:tempPass});
-        }
-      }
-    }catch(_){}
+      const act=(await ref.once('value')).val();
+      const temp=(act&&act.tempPass)||u.pendingPasswordReset;
+      if(temp) await createClientAuth(u.email,temp);
+      if(!act) await ref.set({userId:u.id,email:u.email,createdAt:today()});
+      else if(act.tempPass||act.currentPassHash) await ref.update({tempPass:null,currentPassHash:null});
+      if(u.pendingPasswordReset) await fbUpd('users/'+u.id,{pendingPasswordReset:null});
+    }catch(e){ if(e.code==='auth/too-many-requests') return; }
   }
 }
 
@@ -12178,11 +12151,12 @@ function clientUserAdminHTML(userId){
     </div>
   </div>
   <div style="margin-bottom:12px">
-    <label style="font-size:11px;font-weight:600;color:var(--text2);display:block;margin-bottom:4px">Set Password${u.pendingPasswordReset?` <span style="color:var(--amber);font-weight:400">(reset email sent — pending activation)</span>`:''}</label>
+    <label style="font-size:11px;font-weight:600;color:var(--text2);display:block;margin-bottom:4px">Set Password</label>
     <div style="display:flex;gap:8px">
       <input id="cum-pwd" class="form-input" placeholder="New password (min 6 chars)" style="flex:1"/>
       <button class="btn btn-sm" data-uid="${u.id}" onclick="adminSetClientPwdInline(this.dataset.uid)">Set</button>
     </div>
+    <div style="font-size:11px;color:var(--text3);margin-top:3px">For a client who already has a sign-in, this emails them a link to choose a new password.</div>
   </div>
   <div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:12px;border-top:1px solid var(--border)">
     ${isActive
@@ -12206,53 +12180,17 @@ async function adminSetClientPwdInline(userId){
   if(!pwd||pwd.length<6){toast('Password must be at least 6 characters');return;}
   const u=USERS.find(x=>x.id===userId);
   if(!u){toast('User not found');return;}
+  if(!u.email){toast('This client has no email');return;}
   try{
-    var emailKey=btoa(u.email).replace(/[^a-zA-Z0-9]/g,'_');
-    var actSnap=await db.ref('client_activations/'+emailKey).once('value').catch(function(){return null;});
-    var actVal=actSnap&&actSnap.val?actSnap.val():null;
-
-    // Gather candidate passwords to try signing in as the client via REST
-    // currentPassHash is SHA-256 (one-way) — cannot be used to recover plaintext; use tempPass only
-    var candidates=[];
-    if(actVal&&actVal.tempPass) candidates.push(actVal.tempPass);
-
-    var updated=false;
-    for(var ci=0;ci<candidates.length&&!updated;ci++){
-      try{
-        var r1=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=AIzaSyC-PPxwQx7dsYywxM1fl_rP3qgbXe1LdM4',{
-          method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({email:u.email,password:candidates[ci],returnSecureToken:true})
-        });
-        var d1=await r1.json();
-        if(d1.idToken&&!d1.error){
-          var r2=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:update?key=AIzaSyC-PPxwQx7dsYywxM1fl_rP3qgbXe1LdM4',{
-            method:'POST',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({idToken:d1.idToken,password:pwd,returnSecureToken:true})
-          });
-          var d2=await r2.json();
-          if(!d2.error){
-            updated=true;
-            const h=await (async function(){try{const enc=new TextEncoder();const buf=await crypto.subtle.digest('SHA-256',enc.encode(pwd));return Array.from(new Uint8Array(buf)).map(function(b){return b.toString(16).padStart(2,'0');}).join('');}catch(e){return null;}})();
-            await db.ref('client_activations/'+emailKey).update({currentPassHash:h||null,tempPass:pwd}).catch(function(){});
-          }
-        }
-      }catch(_){}
+    const result=await createClientAuth(u.email,pwd);
+    if(result==='exists'){
+      if(!confirm(u.name+' already has a sign-in, so only they can change the password.\n\nEmail '+u.email+' a link to set a new one?')) return;
+      await auth.sendPasswordResetEmail(u.email);
     }
-
-    if(!updated){
-      // No candidate worked — store tempPass so it applies on first login
-      var existing=actVal||{};
-      await db.ref('client_activations/'+emailKey).set(
-        Object.assign({},existing,{userId:userId,email:u.email,tempPass:pwd,currentPassHash:null})
-      ).catch(function(){});
-    }
-
-    // Clear pendingPasswordReset flag
+    const emailKey=btoa(u.email).replace(/[^a-zA-Z0-9]/g,'_');
+    await db.ref('client_activations/'+emailKey).update({userId,email:u.email,tempPass:null,currentPassHash:null});
     await fbUpd('users/'+userId,{pendingPasswordReset:null});
-
-    toast(updated
-      ?'✓ Password changed to: '+pwd+'. Client can log in with new password immediately.'
-      :'✓ Password set to: '+pwd+'. Will apply on client’s next login.');
+    toast(result==='created'?'✓ Password set. '+u.name+' can sign in now.':'✓ Reset link sent to '+u.email);
     closeModal(); render();
   }catch(e){toast('Error: '+e.message);}
 }
@@ -12304,12 +12242,16 @@ async function createClientUserSubmit(){
   const userRecord={id:userId,name,email,role:'client',active:true,clientId,
     createdAt:today(),createdBy:currentUser.id};
   try{
+    const result=await createClientAuth(email,pwd);
     auditCapture('set','users/'+userId,userRecord);
     await db.ref('users/'+userId).set(userRecord);
-    // Write client_activations so login works immediately
     var emailKey=btoa(email).replace(/[^a-zA-Z0-9]/g,'_');
-    await db.ref('client_activations/'+emailKey).set({userId,email,tempPass:pwd,currentPassHash:null,createdAt:today()}).catch(function(){});
-    toast('✓ Client user created: '+name+' ('+email+')\nPassword: '+pwd);
+    await db.ref('client_activations/'+emailKey).set({userId,email,createdAt:today()}).catch(function(){});
+    if(result==='exists'){
+      // The email had an account before, so its old password still applies until they reset it.
+      await auth.sendPasswordResetEmail(email).catch(function(){});
+      toast('✓ Client user created. '+email+' already had a sign-in, so a link to set a new password was emailed.');
+    } else toast('✓ Client user created: '+name+' ('+email+')\nPassword: '+pwd);
     closeModal(); render();
   }catch(e){setErr('Error: '+e.message);}
 }
@@ -12345,32 +12287,6 @@ function settClientUsersHTML(){
     </div>`;
   }).join('')}`;
 }
-function viewClientPwd(userId){
-  const u=USERS.find(x=>x.id===userId);
-  if(!u){toast('User not found');return;}
-  if(u.pendingPasswordReset){
-    alert('Login details for '+u.name+':\n\nEmail: '+u.email+'\nTemp password: '+u.pendingPasswordReset+'\n\nThey will be asked to set a new password on first login.');
-  } else {
-    toast('No pending password on file. Use Set pwd to generate one.');
-  }
-}
-async function setClientPassword(userId){
-  const u=USERS.find(x=>x.id===userId);
-  if(!u){toast('User not found');return;}
-  const auto='Client@'+Math.random().toString(36).slice(2,8);
-  const entered=prompt('Set password for '+u.name+'\n\nEnter a custom password, or leave blank to auto-generate:\n(Leave blank → '+auto+')','' );
-  if(entered===null) return; // cancelled
-  const tempPass=(entered.trim())||auto;
-  if(tempPass.length<6){toast('Password must be at least 6 characters');return;}
-  try{
-    var emailKey=btoa(u.email).replace(/[^a-zA-Z0-9]/g,'_');
-    await fbUpd('users/'+userId,{pendingPasswordReset:tempPass});
-    await db.ref('client_activations/'+emailKey).set({userId,email:u.email,tempPass,createdAt:today()}).catch(function(){});
-    alert('Password set for '+u.name+':\n\nEmail: '+u.email+'\nPassword: '+tempPass+'\n\nShare this securely. They will be asked to change it on next login.');
-    toast('✓ Password set for '+u.name);
-    render();
-  }catch(e){toast('Error: '+e.message);}
-}
 async function deleteClientUser(userId){
   const u=USERS.find(x=>x.id===userId);
   if(!u){toast('User not found');return;}
@@ -12388,7 +12304,6 @@ async function deleteClientUser(userId){
     render();
   }catch(e){toast('Error: '+e.message);}
 }
-async function resetClientUserPassword(userId){ return setClientPassword(userId); }
 async function toggleClientUserActive(userId,active){
   const u=USERS.find(x=>x.id===userId);
   if(!u){toast('User not found');return;}

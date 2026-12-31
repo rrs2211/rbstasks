@@ -1689,7 +1689,7 @@ let _pushOpenTask=new URLSearchParams(location.search).get('task')||'';
 function pushOpenPending(){
   if(!_pushOpenTask||!currentUser||!loaded.tasks)return;
   const id=_pushOpenTask,room=id.startsWith('chat-')?id.slice(5):'';
-  if(room&&(!chatLoaded||!loaded.users||!loaded.depts))return; // chatStart() calls this again once chats are in
+  if(room&&(!chatLoaded||!loaded.users||!loaded.depts))return; // chatCheckLoaded() calls this again once chats are in
   _pushOpenTask='';
   history.replaceState(null,'',location.pathname+(loginAs()?'?as='+loginAs():''));
   if(room) openChatRoom(room);
@@ -2183,12 +2183,21 @@ function getNewTaskContext(){
 //  Team      : room 'dept_<deptId>'  — people of that department + admins; membership follows the staff list
 //  Group     : room 'grp_<id>'       — hand-picked members, stored on the room
 //  One-to-one: room 'dm_<a>_<b>'
-//  Data: chat_rooms/{room} (members, reads/{userId}=last message key read) and chat_messages/{room}/{pushKey}.
+//  Data: chat_rooms/{room} (members/{userId}=true, reads/{userId}=last message key read) and chat_messages/{room}/{pushKey}.
+//        chat_rooms/_idx/{userId}/{room}=true lists each person's groups and one-to-one chats, because the database
+//        rules let nobody list every room. chat_rooms/_who/{login uid}=userId ties a sign-in to its staff record;
+//        the rules accept it only when the two emails match. The rules, not this page, are what keep chats private.
 //  Message keys are Firebase push keys, so key order is time order. Client logins never see any of this.
 // ═══════════════════════════════════════
 const CHAT_PAGE=40;          // latest messages kept live per conversation
 const CHAT_MAX_LEN=4000;
-let _chatRefs={};            // {roomId: live query}
+let _chatRefs={};            // {roomId: live query of messages}
+let _chatMeta={};            // {roomId: live ref of the room's details}
+let _chatMetaDone={};        // {roomId: true once its details, or a refusal, came back}
+let _chatDenied={};          // {roomId: true when the rules refused it; not asked again until it leaves the list}
+let _chatIdx=null;           // {roomId:true} this person's groups and one-to-one chats, null until loaded
+let _chatOpenRules=null;     // true when the database still lets any login list every chat
+let _chatRun=0;
 let _chatReady={};           // {roomId: true once the first batch is in}
 let _chatAllLoaded={};       // {roomId: true when nothing older is left}
 let _chatPending={};         // {msgKey: true until the server confirms}
@@ -2264,24 +2273,80 @@ window.addEventListener('focus',()=>{if(currentUser&&curChatRoom)chatMarkRead(cu
 document.addEventListener('visibilitychange',()=>{if(currentUser&&curChatRoom)chatMarkRead(curChatRoom);});
 
 // ── Live listeners ─────────────────────────────────────
-function chatStart(){
-  chatReset();
-  db.ref('chat_rooms').on('value',s=>{
-    if(!currentUser||isClientUser()){CHAT_ROOMS=[];return;}
-    const v=s.val()||{};
-    CHAT_ROOMS=Object.keys(v).map(k=>({...v[k],id:k}));
-    chatLoaded=true;_chatErr='';
-    chatSync();chatPaint();pushOpenPending();
-  },e=>{if(currentUser)_chatErr=e.code;chatPaint();});
+// Ties this Firebase sign-in to the person's TaskHub record. Never claims a record with a different email.
+async function claimIdentity(){
+  const fu=auth.currentUser;
+  if(_isFile||!fu||!currentUser)return false;
+  const same=e=>String(e||'').trim().toLowerCase()===String(fu.email||'').toLowerCase();
+  if(!fu.email||!same(currentUser.email))return false;
+  try{await db.ref('chat_rooms/_who/'+fu.uid).set(currentUser.id);return true;}
+  catch(e){console.warn('[identity]',e&&e.code);return false;}
 }
-// Keeps one live query per conversation; also run after every render so staff and department changes are picked up
+async function chatStart(){
+  chatReset();
+  if(!currentUser||_isFile)return;
+  const run=_chatRun,me=currentUser.id,mine=await claimIdentity();
+  if(run!==_chatRun||isClientUser())return;
+  if(!mine){_chatErr='SIGN_IN';chatPaint();return;}
+  await chatMigrate();
+  if(run!==_chatRun)return;
+  db.ref('chat_rooms/_idx/'+me).on('value',s=>{_chatIdx=s.val()||{};chatSync();chatPaint();chatCheckLoaded();},
+    e=>{_chatErr=e.code;chatPaint();});
+}
+// Only while the database rules are still the open ones: moves older chats to the private layout.
+// Once the private rules are in place, listing every room is refused and this does nothing.
+async function chatMigrate(){
+  let all;
+  try{all=(await db.ref('chat_rooms').once('value')).val()||{};}catch(e){_chatOpenRules=false;return;}
+  _chatOpenRules=true;
+  const up={},idx=all._idx||{};
+  Object.keys(all).forEach(id=>{
+    const r=all[id];if(id[0]==='_'||!r||(r.type!=='dm'&&r.type!=='group')||!r.members)return;
+    const ids=chatMemberIds(r.members);
+    if(Array.isArray(r.members))up['chat_rooms/'+id+'/members']=chatMemberMap(ids);
+    ['lastMsg','lastMsgTs','lastMsgUser'].forEach(k=>{if(r[k]!==undefined)up['chat_rooms/'+id+'/'+k]=null;});
+    ids.forEach(u=>{if(!idx[u]||!idx[u][id])up['chat_rooms/_idx/'+u+'/'+id]=true;});
+  });
+  if(Object.keys(up).length)try{await db.ref().update(up);}catch(e){console.warn('[chat] move failed',e&&e.code);}
+}
+function chatMemberIds(m){return Array.isArray(m)?m.filter(Boolean):Object.keys(m||{}).filter(k=>m[k]===true);}
+function chatMemberMap(ids){const o={};ids.forEach(i=>{o[i]=true;});return o;}
+function chatCheckLoaded(){
+  if(chatLoaded||!_chatIdx||!loaded.users||!loaded.depts||!Object.keys(_chatIdx).every(id=>_chatMetaDone[id]))return;
+  chatLoaded=true;pushOpenPending();
+}
+// Keeps live queries only for this person's own conversations; also run after every render so staff and department changes are picked up
 function chatSync(){
-  if(!currentUser||isClientUser()){if(Object.keys(_chatRefs).length)chatReset();return;}
-  if(!chatLoaded||!loaded.users||!loaded.depts)return;
-  const want=new Set(chatMyRooms().map(r=>r.id));
-  if(curChatRoom){if(getChatRoom(curChatRoom))want.add(curChatRoom);else curChatRoom=null;}
+  if(!currentUser||isClientUser()){if(_chatIdx||Object.keys(_chatMeta).length)chatReset();return;}
+  if(!_chatIdx||!loaded.users||!loaded.depts)return;
+  const metas=new Set([...chatMyRooms().filter(r=>r.type==='all'||r.type==='dept').map(r=>r.id),...Object.keys(_chatIdx)]);
+  Object.keys(_chatMeta).forEach(id=>{if(!metas.has(id)){_chatMeta[id].off();delete _chatMeta[id];delete _chatMetaDone[id];CHAT_ROOMS=CHAT_ROOMS.filter(r=>r.id!==id);}});
+  Object.keys(_chatDenied).forEach(id=>{if(!metas.has(id))delete _chatDenied[id];});
+  metas.forEach(id=>{if(!_chatMeta[id]&&!_chatDenied[id])chatAttachMeta(id);});
+  const want=new Set(chatMyRooms().map(r=>r.id).filter(id=>!_chatDenied[id]));
+  if(curChatRoom&&!getChatRoom(curChatRoom))curChatRoom=null;
   Object.keys(_chatRefs).forEach(id=>{if(!want.has(id))chatDetach(id);});
   want.forEach(id=>{if(!_chatRefs[id])chatAttach(id);});
+}
+function chatAttachMeta(id){
+  const ref=_chatMeta[id]=db.ref('chat_rooms/'+id);
+  ref.on('value',s=>{
+    if(_chatMeta[id]!==ref)return;
+    const v=s.val();
+    CHAT_ROOMS=CHAT_ROOMS.filter(r=>r.id!==id);
+    if(v)CHAT_ROOMS.push({...v,id,members:chatMemberIds(v.members)});
+    _chatMetaDone[id]=true;
+    chatSync();chatPaint();chatCheckLoaded();
+  },e=>{
+    if(_chatMeta[id]!==ref)return;
+    CHAT_ROOMS=CHAT_ROOMS.filter(r=>r.id!==id);_chatMetaDone[id]=true;
+    chatRefused(id,e);chatCheckLoaded();
+  });
+}
+function chatRefused(id,e){
+  _chatDenied[id]=true;
+  if(id==='all_staff')_chatErr=e.code;
+  chatPaint();
 }
 function chatAttach(id){
   const ref=_chatRefs[id]=db.ref('chat_messages/'+id).orderByKey().limitToLast(CHAT_PAGE);
@@ -2293,7 +2358,7 @@ function chatAttach(id){
     if(first){_chatReady[id]=true;if(Object.keys(v).length<CHAT_PAGE)_chatAllLoaded[id]=true;}
     if(fresh.length&&!chatViewing(id))chatAlert(id,v[fresh[fresh.length-1]],fresh.length);
     chatPaint();chatMarkRead(id);
-  },e=>{if(_chatRefs[id]===ref){delete _chatRefs[id];_chatErr=e.code;chatPaint();}});
+  },e=>{if(_chatRefs[id]===ref){chatDetach(id);chatRefused(id,e);}});
 }
 function chatDetach(id){
   if(_chatRefs[id])_chatRefs[id].off();
@@ -2302,8 +2367,11 @@ function chatDetach(id){
 // On login and logout, so nothing carries over to the next person on this computer
 function chatReset(){
   if(_chatPhoneT)chatPhoneFlush();
-  try{db.ref('chat_rooms').off();}catch(_){}
+  _chatRun++;
+  if(currentUser)try{db.ref('chat_rooms/_idx/'+currentUser.id).off();}catch(_){}
   Object.keys(_chatRefs).forEach(chatDetach);
+  Object.values(_chatMeta).forEach(r=>r.off());
+  _chatMeta={};_chatMetaDone={};_chatDenied={};_chatIdx=null;_chatOpenRules=null;
   CHAT_ROOMS=[];CHAT_MESSAGES={};_chatPending={};_chatDrafts={};_chatFind='';_chatQ=null;_chatErr='';curChatRoom=null;chatLoaded=false;
 }
 function chatAlert(id,msg,n){
@@ -2337,7 +2405,7 @@ async function sendChatMessage(){
   up['chat_messages/'+id+'/'+key]={id:key,roomId:id,userId:currentUser.id,uname:currentUser.name||'',text,ts:firebase.database.ServerValue.TIMESTAMP};
   if(r.isNew){
     const base='chat_rooms/'+id+'/';
-    up[base+'id']=id;up[base+'type']='dm';up[base+'members']=[...r.members].sort();up[base+'createdAt']=Date.now();up[base+'createdBy']=currentUser.id;
+    up[base+'id']=id;up[base+'type']='dm';up[base+'members']=chatMemberMap(r.members);r.members.forEach(u=>{up['chat_rooms/_idx/'+u+'/'+id]=true;});up[base+'createdAt']=Date.now();up[base+'createdBy']=currentUser.id;
   }
   inp.value='';inp.style.height='auto';delete _chatDrafts[id];
   _chatPending[key]=true;_chatStick=true;
@@ -2445,8 +2513,8 @@ function chatListHTML(){
 }
 function chatMsgsHTML(r){
   const id=r.id,q=(_chatQ||'').toLowerCase().trim();
-  if(_chatErr)return`<div class="chat-empty"><div style="max-width:340px;text-align:center">⚠ Messages could not be loaded${_chatErr==='PERMISSION_DENIED'?' because the Firebase rules block them. Ask your admin to check the chat_rooms and chat_messages rules.':'.'}</div></div>`;
-  if(!_chatReady[id])return'<div class="chat-empty"><div>Loading…</div></div>';
+  if(_chatErr)return`<div class="chat-empty"><div style="max-width:340px;text-align:center">⚠ Messages could not be loaded${_chatErr==='SIGN_IN'?'. Please log out and sign in again. If it still happens, ask your admin to check that your TaskHub email is the one you sign in with.':_chatErr==='PERMISSION_DENIED'?' because the Firebase rules block them. Ask your admin to check the chat_rooms and chat_messages rules.':'.'}</div></div>`;
+  if(!_chatReady[id]&&!r.isNew)return'<div class="chat-empty"><div>Loading…</div></div>';
   let list=chatMsgs(id);
   if(!list.length)return'<div class="chat-empty"><div>No messages yet. Write the first one below.</div></div>';
   if(q)list=list.filter(m=>((m.text||'')+' '+(getUser(m.userId)?.name||m.uname||'')).toLowerCase().includes(q));
@@ -2474,7 +2542,8 @@ function chatPage(){
     <div class="chat-sidebar-hdr"><span style="font-size:14px;font-weight:700">Messages</span>
       <button class="btn btn-ghost btn-xs" onclick="openModal('newChatGroup',{})">+ New group</button></div>
     <div style="padding:8px 10px;border-bottom:1px solid var(--border)"><input class="form-input" id="chat-find" placeholder="Find a person or team…" style="font-size:12px;padding:6px 10px" value="${escHtml(_chatFind)}" oninput="_chatFind=this.value;chatPaint()"/></div>
-    <div class="chat-room-list" id="chat-list">${chatListHTML()}</div></div>`;
+    <div class="chat-room-list" id="chat-list">${chatListHTML()}</div>
+    <div id="chat-lock">${chatLockHTML()}</div></div>`;
   if(!r)return`<div class="chat-shell">${side}<div class="chat-main"><div class="chat-empty">
     <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--text3)" stroke-width="1.2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
     <div>Pick Everyone, a team or a person to start</div></div></div></div>`;
@@ -2502,12 +2571,18 @@ function chatPage(){
 }
 function chatGrow(el){el.style.height='auto';el.style.height=Math.min(el.scrollHeight,120)+'px';}
 function chatAtEnd(box){return box.scrollHeight-box.scrollTop-box.clientHeight<80;}
+// Super admin only: whether the database itself is keeping chats private
+function chatLockHTML(){
+  if(currentUser.role!=='superadmin'||_chatOpenRules===null)return'';
+  return`<div style="padding:8px 14px;border-top:1px solid var(--border);font-size:11px;color:${_chatOpenRules?'var(--amber)':'var(--text3)'}">${_chatOpenRules?'🔓 Not private yet: publish the chat rules in Firebase, then refresh':'🔒 Private chat rules are on'}</div>`;
+}
 // Redraws only the conversation list, messages and badges, so typing is never interrupted
 function chatPaint(){
   if(!currentUser||isClientUser())return;
   updateChatBadge();
   if(curPage!=='chat')return;
   const list=document.getElementById('chat-list');if(list)list.innerHTML=chatListHTML();
+  const lock=document.getElementById('chat-lock');if(lock)lock.innerHTML=chatLockHTML();
   const box=document.getElementById('chat-msgs'),r=curChatRoom&&getChatRoom(curChatRoom);
   if(!box||!r)return;
   const stick=_chatStick||chatAtEnd(box),top=box.scrollTop;
@@ -2551,7 +2626,9 @@ async function createChatGroup(){
   if(!name||!picked.length){toast('Enter a group name and pick at least one member');return;}
   if(_isFile){toast('Messages work on the live TaskHub site, not in a copy opened from a folder');return;}
   const id='grp_'+uid();
-  try{await fbSetRaw('chat_rooms/'+id,{id,type:'group',name,members:[currentUser.id,...picked],createdAt:Date.now(),createdBy:currentUser.id});}
+  const all=[currentUser.id,...picked],up={['chat_rooms/'+id]:{id,type:'group',name,members:chatMemberMap(all),createdAt:Date.now(),createdBy:currentUser.id}};
+  all.forEach(u=>{up['chat_rooms/_idx/'+u+'/'+id]=true;});
+  try{await db.ref().update(up);}
   catch(e){toast('Could not create the group: '+(e.code||e.message));return;}
   openChatRoom(id);toast('Group "'+name+'" created');
 }
@@ -2570,14 +2647,15 @@ function manageChatGroupHTML({roomId}){
 }
 async function chatSetMember(userId,add){
   const id=document.getElementById('grp-manage')?.dataset.room,r=id&&getChatRoom(id);if(!r||r.type!=='group')return;
-  const members=add?[...new Set([...r.members,userId])]:r.members.filter(m=>m!==userId);
-  try{await fbUpdRaw('chat_rooms/'+id,{members});toast(add?'Member added':'Member removed');render();}
+  const v=add?true:null;
+  try{await db.ref().update({['chat_rooms/'+id+'/members/'+userId]:v,['chat_rooms/_idx/'+userId+'/'+id]:v});toast(add?'Member added':'Member removed');render();}
   catch(e){toast('Could not update the group: '+(e.code||e.message));}
 }
 async function deleteChatGroup(){
   const id=document.getElementById('grp-manage')?.dataset.room,r=id&&getChatRoom(id);if(!r||r.type!=='group')return;
   if(!confirm('Delete "'+r.name+'" and all its messages for everyone? This cannot be undone.'))return;
-  try{await db.ref().update({['chat_messages/'+id]:null,['chat_rooms/'+id]:null});if(curChatRoom===id)curChatRoom=null;closeModal();toast('Group deleted');}
+  const up={['chat_messages/'+id]:null,['chat_rooms/'+id]:null};r.members.forEach(u=>{up['chat_rooms/_idx/'+u+'/'+id]=null;});
+  try{await db.ref().update(up);if(curChatRoom===id)curChatRoom=null;closeModal();toast('Group deleted');}
   catch(e){toast('Could not delete the group: '+(e.code||e.message));}
 }
 
@@ -7279,6 +7357,7 @@ async function finishLogin(cred, realEmail){
   }
   currentUser={...matched,pendingPasswordReset:null};
   LS.set('currentUser',{id:currentUser.id,name:currentUser.name,role:currentUser.role,email:currentUser.email,deptId:currentUser.deptId,deptIds:currentUser.deptIds,firmId:currentUser.firmId,active:currentUser.active,billingEnabled:currentUser.billingEnabled,photoUrl:currentUser.photoUrl||null});
+  await claimIdentity();
   // Record last login time
   db.ref('users/'+currentUser.id).update({lastLoginAt:new Date().toISOString()}).catch(function(){});
   auditWrite({grp:'session',act:'Logged in',col:'users',rid:currentUser.id,title:currentUser.name,msg:(navigator.userAgent||'').slice(0,120)});
@@ -12594,22 +12673,23 @@ async function createUser(){
   };
   // Create Firebase Auth account with REAL email + password
   try {
-    await auth.createUserWithEmailAndPassword(email, password);
-    
-  } catch(e){
-    if(e.code==='auth/email-already-in-use'){
+    if(await createClientAuth(email,password)==='exists'){
       toast('This email already has a Firebase account. Use a different email or reset password.');
-    } else {
-      toast('Auth error: '+e.code);
+      return;
     }
+  } catch(e){
+    toast('Auth error: '+(e.code||e.message));
     return;
   }
-  await fbSet('users/'+id, userData);
+  try{ await fbSetRaw('users/'+id, userData); }
+  catch(e){ toast('Could not save the user: '+(e.code||e.message)); return; }
   closeModal();
   toast('User "'+name+'" created ✓ — they can login with: '+email);
 }
 function editUserHTML({id}){
   const u=USERS.find(x=>x.id===id);if(!u)return'';
+  const sa=currentUser.role==='superadmin';
+  if(!sa&&id!==currentUser.id)return mHdr('Edit User')+'<p style="padding:12px">Only a super admin can edit other users.</p>';
   return`${mHdr('Edit User')}
   <div class="form-row" style="align-items:center;display:flex;gap:12px;margin-bottom:14px">
     ${getAvatarHTML(id,52,15)}
@@ -12621,9 +12701,9 @@ function editUserHTML({id}){
     </div>
   </div>
   <div class="form-row"><label class="form-label">Name</label><input class="form-input" id="uf-name" value="${u.name}"/></div>
-  <div class="form-row"><label class="form-label">Email</label><input class="form-input" type="email" id="uf-email" value="${u.email||''}"/></div>
+  ${sa?`<div class="form-row"><label class="form-label">Email</label><input class="form-input" type="email" id="uf-email" value="${u.email||''}"/></div>`:''}
   <div class="form-row"><label class="form-label">Mobile / WhatsApp</label><input class="form-input" type="tel" id="uf-mobile" value="${u.mobile||u.whatsapp||''}" placeholder="e.g. 9876543210" maxlength="15"/></div>
-  <div class="g2">
+  ${sa?`<div class="g2">
     <div class="form-row"><label class="form-label">Role</label><select class="form-select" id="uf-role"><option value="employee"${u.role==='employee'?' selected':''}>Staff</option><option value="manager"${u.role==='manager'?' selected':''}>Manager</option><option value="superadmin"${u.role==='superadmin'?' selected':''}>Super Admin</option></select></div>
     <div class="form-row"><label class="form-label">Departments</label><div style="background:var(--bg3);border:1px solid var(--border);border-radius:var(--r);padding:7px;max-height:90px;overflow-y:auto">${DEPTS.map(d=>`<label style="display:flex;align-items:center;gap:6px;padding:2px;cursor:pointer"><input type="checkbox" class="uf-dept-cb" value="${d.id}"${(Array.isArray(u.deptIds)?u.deptIds:u.deptId?[u.deptId]:[]).includes(d.id)?' checked':''}><span style="font-size:12px">${d.name}</span></label>`).join('')}</div><div style="font-size:10px;color:var(--text3);margin-top:3px">Select one or more departments</div></div>
   </div>
@@ -12641,10 +12721,10 @@ function editUserHTML({id}){
   </div>
   <div class="form-row"><label class="form-label">Set New Password <span style="font-size:10px;color:var(--text3)">(leave blank to keep)</span></label>
     <input class="form-input" type="password" id="uf-new-password" placeholder="Min 6 characters" autocomplete="new-password"/>
-  </div>
+  </div>`:'<div style="font-size:11px;color:var(--text3);margin-bottom:12px">Email, role, departments and access are set by a super admin.</div>'}
   <div style="display:flex;gap:8px">
     <button class="btn btn-primary" style="flex:1" onclick="updateUser('${id}')">Save</button>
-    <button class="btn btn-danger" onclick="delUser('${id}')">Delete</button>
+    ${sa?`<button class="btn btn-danger" onclick="delUser('${id}')">Delete</button>`:''}
   </div>`;
 }
 async function updateUser(id){
@@ -12664,6 +12744,7 @@ async function updateUser(id){
     mobile: document.getElementById('uf-mobile')?.value?.trim()||''
   };
   if(!updates.name){toast('Name required');return;}
+  if(currentUser.role!=='superadmin')updates={name:updates.name,whatsapp:updates.whatsapp,mobile:updates.mobile};
   await fbUpd('users/'+id, updates);
 
   if(newPassVal){

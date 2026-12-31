@@ -47,7 +47,7 @@ body{background:var(--bg);color:var(--text);overflow-x:hidden;font-family:var(--
 .sp-hint{padding:8px 16px;font-size:10px;color:var(--text3);border-top:1px solid var(--border);display:flex;gap:16px}
 
 /* ── Chat Hub ─────────────────────────────────── */
-.chat-shell{display:flex;height:calc(100vh - var(--header-h) - 32px);gap:0;background:var(--bg2);border-radius:var(--r2);border:1px solid var(--border);overflow:hidden}
+.chat-shell{display:flex;height:calc(100vh - var(--header-h) - 56px);height:calc(100dvh - var(--header-h) - 56px);min-height:320px;gap:0;background:var(--bg2);border-radius:var(--r2);border:1px solid var(--border);overflow:hidden}
 .chat-sidebar{width:260px;flex-shrink:0;border-right:1px solid var(--border);display:flex;flex-direction:column;background:var(--bg2)}
 .chat-sidebar-hdr{padding:12px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between}
 .chat-room-list{flex:1;overflow-y:auto}
@@ -64,7 +64,14 @@ body{background:var(--bg);color:var(--text);overflow-x:hidden;font-family:var(--
 .chat-messages{flex:1;overflow-y:auto;padding:12px 16px;display:flex;flex-direction:column;gap:2px}
 .chat-msg{display:flex;align-items:flex-end;gap:8px;margin-bottom:4px;max-width:100%}
 .chat-msg.mine{flex-direction:row-reverse}
-.chat-msg-bubble{max-width:68%;min-width:40px;padding:8px 12px;border-radius:14px;font-size:13px;line-height:1.5;word-break:break-word;white-space:pre-wrap;overflow-wrap:break-word}
+.chat-msg-col{max-width:68%;min-width:0;display:flex;flex-direction:column;align-items:flex-start}
+.chat-msg.mine .chat-msg-col{align-items:flex-end}
+.chat-msg-who{font-size:11px;font-weight:600;color:var(--text2);margin:4px 0 2px 4px}
+.chat-sec{padding:10px 14px 4px;font-size:10px;font-weight:700;color:var(--text3);text-transform:uppercase;letter-spacing:.6px}
+.chat-more{text-align:center;font-size:11px;color:var(--text3);padding:4px 0 10px}
+.chat-shell .chat-back{display:none;font-size:24px;line-height:1}
+@media(max-width:640px){.chat-shell{height:calc(100vh - var(--header-h) - 30px);height:calc(100dvh - var(--header-h) - 30px)}.chat-shell .chat-sidebar{width:100%;border-right:none}.chat-shell .chat-main{display:none}.chat-shell.open .chat-sidebar{display:none}.chat-shell.open .chat-main{display:flex}.chat-shell .chat-back{display:flex}.top-chat{display:none!important}.chat-input{font-size:16px!important}.chat-msg-col{max-width:80%}}
+.chat-msg-bubble{max-width:100%;min-width:40px;padding:8px 12px;border-radius:14px;font-size:13px;line-height:1.5;word-break:break-word;white-space:pre-wrap;overflow-wrap:break-word}
 .chat-msg.mine .chat-msg-bubble{background:var(--accent);color:#0f1117;border-bottom-right-radius:4px}
 .chat-msg.theirs .chat-msg-bubble{background:var(--bg3);color:var(--text);border-bottom-left-radius:4px}
 .chat-msg-meta{font-size:10px;color:var(--text3);white-space:nowrap;margin-bottom:6px}
@@ -77,7 +84,6 @@ body{background:var(--bg);color:var(--text);overflow-x:hidden;font-family:var(--
 .chat-send-btn{width:36px;height:36px;border-radius:50%;background:var(--accent);border:none;cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:opacity .15s}
 .chat-send-btn:hover{opacity:.85}
 .chat-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;flex:1;color:var(--text3);gap:12px}
-.chat-nav-badge{background:var(--red);color:#fff;font-size:9px;font-weight:700;padding:1px 5px;border-radius:99px;position:absolute;top:4px;right:4px}
 /* ── Batch Work ───────────────────────────────── */
 .batch-badge{background:var(--purple-bg);color:var(--purple);font-size:10px;padding:2px 7px;border-radius:99px;font-weight:600;border:1px solid rgba(167,139,250,.3)}
 
@@ -588,12 +594,10 @@ let taskFilter={depts:[],subdepts:[],priorities:[],statuses:[],clients:[],assign
 let collapsedGroups=new Set(); // tracks which group keys are collapsed
 
 // ── Chat Hub state ──────────────────────────────────────
-let CHAT_ROOMS=[];        // [{id,name,type,members,createdAt,createdBy}]
-let CHAT_MESSAGES={};     // {roomId: {msgId: {id,roomId,userId,text,ts,readBy:{}}}}
-let CHAT_UNREAD={};       // {roomId: count}
+let CHAT_ROOMS=[];        // [{id,name,type,members,reads,createdAt,createdBy}]
+let CHAT_MESSAGES={};     // {roomId: {msgKey: {id,roomId,userId,uname,text,ts}}}
 let curChatRoom=null;
 let perfDrillUser=null; // userId for drill-down in perfTab     // currently open room id
-let chatDraft='';         // current message draft
 let chatLoaded=false;
 
 // ── Batch Work state ────────────────────────────────────
@@ -1210,15 +1214,7 @@ if(!loaded.statuses){loaded.statuses=true;checkLoaded();}else render();},e=>{if(
   // Active timer listener is attached in doEmailLogin/initWithAuth after user is known
   loaded.timer=true; // mark as loaded immediately
 
-  // Chat rooms - only after user is logged in
-  db.ref('chat_rooms').on('value',s=>{
-    const uid=currentUser?.id;
-    CHAT_ROOMS=uid?objToArr(s.val()||{}).filter(r=>Array.isArray(r.members)&&r.members.includes(uid)):[];
-    chatLoaded=true;
-    updateChatBadge();
-    if(curPage==='chat') rerender();
-  });
-  // Chat messages for current room - loaded on demand in openChatRoom()
+  chatStart();
 
   // Auth state listener - purely for monitoring, initWithAuth() handles startup
   auth.onAuthStateChanged(function(fbUser){
@@ -2179,319 +2175,374 @@ function getNewTaskContext(){
 
 
 // ═══════════════════════════════════════
-//  CHAT HUB
+//  MESSAGES (internal staff chat)
+//  Everyone  : room 'all_staff'      — every active staff member
+//  Team      : room 'dept_<deptId>'  — people of that department + admins; membership follows the staff list
+//  Group     : room 'grp_<id>'       — hand-picked members, stored on the room
+//  One-to-one: room 'dm_<a>_<b>'
+//  Data: chat_rooms/{room} (members, reads/{userId}=last message key read) and chat_messages/{room}/{pushKey}.
+//  Message keys are Firebase push keys, so key order is time order. Client logins never see any of this.
 // ═══════════════════════════════════════
+const CHAT_PAGE=40;          // latest messages kept live per conversation
+const CHAT_MAX_LEN=4000;
+let _chatRefs={};            // {roomId: live query}
+let _chatReady={};           // {roomId: true once the first batch is in}
+let _chatAllLoaded={};       // {roomId: true when nothing older is left}
+let _chatPending={};         // {msgKey: true until the server confirms}
+let _chatDrafts={};          // {roomId: unsent text}
+let _chatLoadingOlder=false,_chatStick=true,_chatErr='',_chatFind='',_chatQ=null; // _chatQ: null = search closed
 
-// ── Helpers ──────────────────────────────────────────
-function getChatRoom(id){return CHAT_ROOMS.find(r=>r.id===id);}
+function chatIsStaff(u){return !!u&&u.role!=='client'&&u.active!==false;}
+function chatIsAdmin(u){return !!u&&(u.role==='superadmin'||u.role==='admin');}
+function chatMe(){return getUser(currentUser.id)||currentUser;}
+function chatNode(id){return CHAT_ROOMS.find(r=>r.id===id)||null;}
+function getChatRoomId(a,b){return 'dm_'+[a,b].sort().join('_');}
+function chatByName(a,b){return (a.name||'').localeCompare(b.name||'');}
+
+// Every conversation this person belongs to
+function chatMyRooms(){
+  if(!currentUser||isClientUser())return[];
+  const me=chatMe();
+  const out=[{id:'all_staff',type:'all',name:'Everyone'}];
+  DEPTS.forEach(d=>{if(d&&d.id&&(chatIsAdmin(me)||userDeptIds(me).includes(d.id)))out.push({id:'dept_'+d.id,type:'dept',deptId:d.id,name:d.name||'Team',color:d.color});});
+  CHAT_ROOMS.forEach(r=>{if((r.type==='group'||r.type==='dm')&&Array.isArray(r.members)&&r.members.includes(currentUser.id))out.push(r);});
+  return out;
+}
+function getChatRoom(id){
+  const r=chatMyRooms().find(x=>x.id===id);if(r)return r;
+  // A one-to-one chat nobody has written in yet
+  const other=USERS.find(u=>chatIsStaff(u)&&u.id!==currentUser.id&&getChatRoomId(currentUser.id,u.id)===id);
+  return other?{id,type:'dm',members:[currentUser.id,other.id],isNew:true}:null;
+}
+function chatOther(r){return (r.members||[]).find(m=>m!==currentUser.id);}
+function chatMembers(r){
+  if(r.type==='all')return USERS.filter(chatIsStaff);
+  if(r.type==='dept')return USERS.filter(u=>chatIsStaff(u)&&(chatIsAdmin(u)||userDeptIds(u).includes(r.deptId)));
+  return (r.members||[]).map(getUser).filter(chatIsStaff);
+}
 function chatRoomName(r){
-  if(!r) return '';
-  if(r.type==='group') return r.name||'Group';
-  // DM: show the other person's name
-  const otherId=r.members?.find(m=>m!==currentUser.id);
-  return getUser(otherId)?.name||'Unknown';
+  if(!r)return'';
+  if(r.type==='dm')return getUser(chatOther(r))?.name||'Former staff';
+  return r.name||'Group';
 }
 function chatRoomAvatar(r){
-  if(!r) return '';
-  if(r.type==='group'){
-    const initials2=(r.name||'G').substring(0,2).toUpperCase();
-    return `<div class="chat-room-avatar" style="background:var(--purple-bg);color:var(--purple);font-size:11px">${initials2}</div>`;
-  }
-  const otherId=r.members?.find(m=>m!==currentUser.id);
-  return getAvatarHTML(otherId,36);
+  if(r.type==='dm')return getAvatarHTML(chatOther(r),36);
+  const [bg,fg,txt]=r.type==='all'?['var(--accent-bg)','var(--accent)','📢']:r.type==='dept'?['var(--blue-bg)','var(--blue)',initials(r.name)]:['var(--purple-bg)','var(--purple)',initials(r.name)];
+  return`<div class="chat-room-avatar" style="background:${bg};color:${fg};font-size:${r.type==='all'?16:11}px">${escHtml(txt)}</div>`;
 }
-function totalUnreadCount(){
-  return Object.values(CHAT_UNREAD).reduce((a,b)=>a+b,0);
+
+// ── Messages, unread counts ────────────────────────────
+function chatMsgs(id){const m=CHAT_MESSAGES[id]||{};return Object.keys(m).sort().map(k=>({...m[k],key:k}));}
+function chatUnread(id){
+  const mark=chatNode(id)?.reads?.[currentUser.id];
+  return chatMsgs(id).filter(m=>m.userId!==currentUser.id&&(mark?m.key>mark:!(m.readBy&&m.readBy[currentUser.id]))).length;
 }
+function totalUnreadCount(){return currentUser?chatMyRooms().reduce((n,r)=>n+chatUnread(r.id),0):0;}
+function chatCount(n){return n>=CHAT_PAGE?CHAT_PAGE+'+':String(n);}
 function updateChatBadge(){
-  const total=totalUnreadCount();
-  // Update badge in DOM if it exists without re-render
-  const badge=document.getElementById('chat-nav-badge');
-  if(badge){badge.textContent=total>0?total:'';badge.style.display=total>0?'block':'none';}
-}
-function getChatRoomId(userId1,userId2){
-  // Deterministic DM room ID
-  return 'dm_'+[userId1,userId2].sort().join('_');
-}
-
-// ── Open a chat room & load messages ──────────────────
-function openChatRoom(roomId){
-  // Verify user is a member of this room before subscribing
-  const room=getChatRoom(roomId);
-  if(room&&room.members&&!room.members.includes(currentUser.id)){
-    console.warn('[Chat] Access denied to room',roomId,'- not a member');
-    toast('You are not a member of this chat');
-    return;
-  }
-  // Detach listener from previous room to prevent stacking
-  if(curChatRoom&&curChatRoom!==roomId){
-    db.ref('chat_messages/'+curChatRoom).off('value');
-  }
-  curChatRoom=roomId;
-  CHAT_MESSAGES[roomId]=CHAT_MESSAGES[roomId]||{};
-  let _lastMsgCount=Object.keys(CHAT_MESSAGES[roomId]).length;
-  // Subscribe to messages for this room only
-  db.ref('chat_messages/'+roomId).on('value',s=>{
-    const newMsgs=s.val()||{};
-    const newCount=Object.keys(newMsgs).length;
-    // Detect new incoming message (not from self) for desktop notification
-    if(newCount>_lastMsgCount){
-      const allMsgs=Object.values(newMsgs).sort((a,b)=>a.ts-b.ts);
-      const latest=allMsgs[allMsgs.length-1];
-      if(latest&&latest.userId!==currentUser.id&&!latest.readBy?.[currentUser.id]){
-        const room=getChatRoom(roomId)||{};
-        const sender=getUser(latest.userId);
-        const title=(room.type==='group'?room.name:sender?.name)||'New message';
-        showDesktopNotif(title,latest.text.slice(0,80),null);
-      }
-    }
-    _lastMsgCount=newCount;
-    CHAT_MESSAGES[roomId]=newMsgs;
-    // Mark messages as read
-    const msgs=Object.values(CHAT_MESSAGES[roomId]);
-    msgs.forEach(msg=>{
-      if(msg.userId!==currentUser.id&&!(msg.readBy&&msg.readBy[currentUser.id])){
-        db.ref('chat_messages/'+roomId+'/'+msg.id+'/readBy/'+currentUser.id).set(Date.now());
-      }
-    });
-    CHAT_UNREAD[roomId]=0;
-    updateChatBadge();
-    if(curPage==='chat'&&curChatRoom===roomId){
-      rerender();
-      setTimeout(()=>{const el=document.getElementById('chat-msgs-end');if(el)el.scrollIntoView();},50);
-    }
+  const n=totalUnreadCount();
+  document.querySelectorAll('.chat-badge').forEach(b=>{
+    b.textContent=n?(n>99?'99+':n):'';
+    if(n)b.style.removeProperty('display');else b.style.setProperty('display','none','important');
   });
-  render();
-  setTimeout(()=>{
-    const inp=document.getElementById('chat-inp');if(inp)inp.focus();
-    const el=document.getElementById('chat-msgs-end');if(el)el.scrollIntoView();
-  },80);
+}
+function chatBadgeHTML(cls,style){
+  const n=totalUnreadCount();
+  return`<span class="${cls} chat-badge" style="${style||''}${n?'':';display:none!important'}">${n?(n>99?'99+':n):''}</span>`;
+}
+function chatViewing(id){return curPage==='chat'&&curChatRoom===id&&!modalState&&document.visibilityState==='visible'&&document.hasFocus();}
+function chatMarkRead(id){
+  if(!id||!currentUser||_isFile||!chatViewing(id)||!chatUnread(id))return;
+  const all=chatMsgs(id),last=all[all.length-1].key;
+  db.ref('chat_rooms/'+id+'/reads/'+currentUser.id).set(last).catch(()=>{});
+}
+window.addEventListener('focus',()=>{if(currentUser&&curChatRoom)chatMarkRead(curChatRoom);});
+document.addEventListener('visibilitychange',()=>{if(currentUser&&curChatRoom)chatMarkRead(curChatRoom);});
+
+// ── Live listeners ─────────────────────────────────────
+function chatStart(){
+  chatReset();
+  db.ref('chat_rooms').on('value',s=>{
+    if(!currentUser||isClientUser()){CHAT_ROOMS=[];return;}
+    const v=s.val()||{};
+    CHAT_ROOMS=Object.keys(v).map(k=>({...v[k],id:k}));
+    chatLoaded=true;_chatErr='';
+    chatSync();chatPaint();
+  },e=>{if(currentUser)_chatErr=e.code;chatPaint();});
+}
+// Keeps one live query per conversation; also run after every render so staff and department changes are picked up
+function chatSync(){
+  if(!currentUser||isClientUser()){if(Object.keys(_chatRefs).length)chatReset();return;}
+  if(!chatLoaded||!loaded.users||!loaded.depts)return;
+  const want=new Set(chatMyRooms().map(r=>r.id));
+  if(curChatRoom){if(getChatRoom(curChatRoom))want.add(curChatRoom);else curChatRoom=null;}
+  Object.keys(_chatRefs).forEach(id=>{if(!want.has(id))chatDetach(id);});
+  want.forEach(id=>{if(!_chatRefs[id])chatAttach(id);});
+}
+function chatAttach(id){
+  const ref=_chatRefs[id]=db.ref('chat_messages/'+id).orderByKey().limitToLast(CHAT_PAGE);
+  ref.on('value',s=>{
+    if(_chatRefs[id]!==ref)return;
+    const v=s.val()||{},have=CHAT_MESSAGES[id]||{},first=!_chatReady[id];
+    const fresh=first?[]:Object.keys(v).filter(k=>!have[k]&&v[k].userId!==currentUser.id).sort();
+    CHAT_MESSAGES[id]={...have,...v}; // older pages already loaded stay
+    if(first){_chatReady[id]=true;if(Object.keys(v).length<CHAT_PAGE)_chatAllLoaded[id]=true;}
+    if(fresh.length&&!chatViewing(id))chatAlert(id,v[fresh[fresh.length-1]],fresh.length);
+    chatPaint();chatMarkRead(id);
+  },e=>{if(_chatRefs[id]===ref){delete _chatRefs[id];_chatErr=e.code;chatPaint();}});
+}
+function chatDetach(id){
+  if(_chatRefs[id])_chatRefs[id].off();
+  delete _chatRefs[id];delete _chatReady[id];delete _chatAllLoaded[id];delete CHAT_MESSAGES[id];
+}
+// On login and logout, so nothing carries over to the next person on this computer
+function chatReset(){
+  try{db.ref('chat_rooms').off();}catch(_){}
+  Object.keys(_chatRefs).forEach(chatDetach);
+  CHAT_ROOMS=[];CHAT_MESSAGES={};_chatPending={};_chatDrafts={};_chatFind='';_chatQ=null;_chatErr='';curChatRoom=null;chatLoaded=false;
+}
+function chatAlert(id,msg,n){
+  const r=getChatRoom(id);if(!r||!msg)return;
+  const who=getUser(msg.userId)?.name||msg.uname||'Someone';
+  const title='💬 '+(r.type==='dm'?who:who+' · '+chatRoomName(r));
+  const text=(n>1?'('+n+' new) ':'')+(msg.text||'');
+  if(document.visibilityState==='visible'&&document.hasFocus()){toast(title+': '+text.slice(0,80),4000);return;}
+  if(!('Notification' in window)||Notification.permission!=='granted')return;
+  try{const x=new Notification(title,{body:text.slice(0,120),icon:'/favicon.ico',tag:'chat_'+id});x.onclick=()=>{window.focus();x.close();openChatRoom(id);};}catch(_){}
 }
 
-// ── Create DM room ─────────────────────────────────────
-async function startDM(userId){
-  const roomId=getChatRoomId(currentUser.id,userId);
-  const existing=await db.ref('chat_rooms/'+roomId).once('value');
-  if(!existing.val()){
-    await fbSet('chat_rooms/'+roomId,{
-      id:roomId,type:'dm',
-      members:[currentUser.id,userId],
-      createdAt:Date.now(),createdBy:currentUser.id,name:''
-    });
-  }
-  curChatRoom=roomId;
-  navigate('chat');
-  openChatRoom(roomId);
+// ── Opening, sending, history ──────────────────────────
+function openChatRoom(id){
+  if(!getChatRoom(id)){toast('This conversation is not available');return;}
+  modalState=null;curChatRoom=id;_chatQ=null;_chatStick=true;
+  if(curPage!=='chat')navigate('chat');else render();
+  chatMarkRead(id);
+  if(window.innerWidth>640)document.getElementById('chat-inp')?.focus();
 }
-
-// ── Create Group ──────────────────────────────────────
-async function createChatGroup(name,memberIds){
-  if(!name.trim()||memberIds.length<1){toast('Enter group name and select members');return;}
-  const id='grp_'+uid();
-  const allMembers=[currentUser.id,...memberIds.filter(m=>m!==currentUser.id)];
-  await fbSet('chat_rooms/'+id,{
-    id,type:'group',name:name.trim(),
-    members:allMembers,createdAt:Date.now(),createdBy:currentUser.id
-  });
-  curChatRoom=id;
-  navigate('chat');
-  openChatRoom(id);
-  toast('Group "'+name.trim()+'" created');
-}
-
-// ── Send message ───────────────────────────────────────
-async function sendChatMessage(roomId){
-  const inp=document.getElementById('chat-inp');
+function startDM(userId){openChatRoom(getChatRoomId(currentUser.id,userId));}
+function chatCloseRoom(){curChatRoom=null;_chatQ=null;render();}
+async function sendChatMessage(){
+  const id=curChatRoom,r=getChatRoom(id),inp=document.getElementById('chat-inp');
   const text=(inp?.value||'').trim();
-  if(!text||!roomId) return;
-  inp.value='';inp.style.height='auto';
-  const msgId=uid();
-  const msg={id:msgId,roomId,userId:currentUser.id,text,ts:Date.now(),readBy:{[currentUser.id]:Date.now()}};
-  await fbSet('chat_messages/'+roomId+'/'+msgId,msg);
-  // Update room last message
-  await fbUpd('chat_rooms/'+roomId,{lastMsg:text,lastMsgTs:Date.now(),lastMsgUser:currentUser.id});
-  // Notify other members (pushNotif for in-app + firebase notification)
-  const room=getChatRoom(roomId)||{members:[],type:'dm'};
-  const notifTitle=(room.type==='group'?(room.name+' — '):'') + currentUser.name;
-  (room.members||[]).filter(m=>m!==currentUser.id).forEach(memberId=>{
-    pushNotif(memberId,'chat',notifTitle,text.slice(0,100),null);
-  });
-  setTimeout(()=>{const el=document.getElementById('chat-msgs-end');if(el)el.scrollIntoView();},30);
+  if(!text||!r)return;
+  if(_isFile){toast('Messages work on the live TaskHub site, not in a copy opened from a folder');return;}
+  if(text.length>CHAT_MAX_LEN){toast('Message is too long (limit '+CHAT_MAX_LEN+' characters)');return;}
+  const key=db.ref('chat_messages/'+id).push().key;
+  const up={};
+  up['chat_messages/'+id+'/'+key]={id:key,roomId:id,userId:currentUser.id,uname:currentUser.name||'',text,ts:firebase.database.ServerValue.TIMESTAMP};
+  if(r.isNew){
+    const base='chat_rooms/'+id+'/';
+    up[base+'id']=id;up[base+'type']='dm';up[base+'members']=[...r.members].sort();up[base+'createdAt']=Date.now();up[base+'createdBy']=currentUser.id;
+  }
+  inp.value='';inp.style.height='auto';delete _chatDrafts[id];
+  _chatPending[key]=true;_chatStick=true;
+  try{await db.ref().update(up);}
+  catch(e){
+    if(CHAT_MESSAGES[id])delete CHAT_MESSAGES[id][key];
+    // Give the text back rather than lose it
+    const now=curChatRoom===id&&document.getElementById('chat-inp');
+    if(!_chatDrafts[id]){_chatDrafts[id]=text;if(now)now.value=text;}
+    toast('Message not sent: '+(e.code==='PERMISSION_DENIED'?'blocked by the Firebase rules':e.message),5000);
+  }
+  delete _chatPending[key];chatPaint();
+}
+// all=true brings in the whole history (used by search)
+async function chatLoadOlder(all){
+  const id=curChatRoom;
+  if(!id||_chatLoadingOlder||_chatAllLoaded[id])return;
+  const oldest=chatMsgs(id)[0]?.key;if(!oldest)return;
+  _chatLoadingOlder=true;chatPaint();
+  try{
+    let q=db.ref('chat_messages/'+id).orderByKey().endBefore(oldest);
+    if(!all)q=q.limitToLast(50);
+    const v=(await q.once('value')).val()||{};
+    if(CHAT_MESSAGES[id]){
+      CHAT_MESSAGES[id]={...v,...CHAT_MESSAGES[id]};
+      if(all||Object.keys(v).length<50)_chatAllLoaded[id]=true;
+    }
+  }catch(e){toast('Could not load older messages: '+e.message);}
+  _chatLoadingOlder=false;
+  const box=document.getElementById('chat-msgs'),fromEnd=box?box.scrollHeight-box.scrollTop:0;
+  _chatStick=false;chatPaint();
+  if(box&&_chatQ===null)box.scrollTop=box.scrollHeight-fromEnd; // stay on the message being read
+}
+function chatSearchToggle(){
+  _chatQ=_chatQ===null?'':null;_chatStick=true;render();
+  if(_chatQ!==null){document.getElementById('chat-q')?.focus();chatLoadOlder(true);}
 }
 
-// ── Chat page ──────────────────────────────────────────
-function chatPage(){
-  const rooms=[...CHAT_ROOMS].sort((a,b)=>(b.lastMsgTs||b.createdAt||0)-(a.lastMsgTs||a.createdAt||0));
-  
-  const sidebarHTML=`
-    <div class="chat-sidebar">
-      <div class="chat-sidebar-hdr">
-        <span style="font-size:13px;font-weight:700">Messages</span>
-        <div style="display:flex;gap:5px">
-          <button class="btn btn-ghost btn-xs" onclick="openModal('newChatGroup',{})" title="New group">⊕ Group</button>
-          <button class="btn btn-ghost btn-xs" onclick="openModal('newDM',{})" title="New message">✉ DM</button>
-        </div>
-      </div>
-      <div class="chat-room-list">
-        ${rooms.length===0?`<div style="padding:20px;text-align:center;font-size:12px;color:var(--text3)">No conversations yet.<br>Start a DM or create a group.</div>`:''}
-        ${rooms.map(r=>{
-          const unread=CHAT_UNREAD[r.id]||0;
-          const lastMsg=r.lastMsg?r.lastMsg.slice(0,35)+(r.lastMsg.length>35?'…':''):'No messages yet';
-          return `<div class="chat-room-item${curChatRoom===r.id?' active':''}" onclick="openChatRoom('${r.id}')">
-            ${chatRoomAvatar(r)}
-            <div class="chat-room-info">
-              <div class="chat-room-name">${chatRoomName(r)}</div>
-              <div class="chat-room-preview">${lastMsg}</div>
-            </div>
-            ${unread>0?`<span class="chat-unread-badge">${unread}</span>`:''}
-          </div>`;
-        }).join('')}
-      </div>
-    </div>`;
-
-  // Show empty state if no room selected OR user is not a member
-  const curRoom=curChatRoom?getChatRoom(curChatRoom):null;
-  const isMember=curRoom&&Array.isArray(curRoom.members)&&curRoom.members.includes(currentUser.id);
-  if(!curChatRoom||(!isMember&&curRoom)){
-    return `<div class="chat-shell">${sidebarHTML}
-      <div class="chat-main"><div class="chat-empty">
-        <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--text3)" stroke-width="1.2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-        <div>Select a conversation or start a new one</div>
-      </div></div></div>`;
-  }
-
-  const room=getChatRoom(curChatRoom)||{id:curChatRoom,type:'dm',members:[currentUser.id],name:'',createdAt:Date.now()};
-  const msgs=Object.values(CHAT_MESSAGES[curChatRoom]||{}).sort((a,b)=>a.ts-b.ts);
-
-  // Group messages by date
-  let lastDate='';
-  const msgsHTML=msgs.map(msg=>{
-    const isMine=msg.userId===currentUser.id;
-    const user=getUser(msg.userId);
-    const msgDate=new Date(msg.ts).toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'});
-    const msgTime=new Date(msg.ts).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'});
-    let dateDivider='';
-    if(msgDate!==lastDate){lastDate=msgDate;dateDivider=`<div class="chat-date-divider">${msgDate}</div>`;}
-    return dateDivider+`<div class="chat-msg ${isMine?'mine':'theirs'}">
-      ${!isMine?`${getAvatarHTML(msg.userId,28)}`:''}
-      <div>
-        ${!isMine&&room.type==='group'?`<div style="font-size:10px;color:var(--text3);margin-bottom:2px;margin-left:4px">${user?.name||'Unknown'}</div>`:''}
-        <div class="chat-msg-bubble">${msg.text.replace(/\n/g,'<br>').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}</div>
-        <div class="chat-msg-meta" style="text-align:${isMine?'right':'left'};margin-top:2px">${msgTime}</div>
-      </div>
-    </div>`;
-  }).join('');
-
-  const headerName=chatRoomName(room);
-  const headerSub=room.type==='group'
-    ?`${room.members?.length||0} members`
-    :(() => {const otherId=room.members?.find(m=>m!==currentUser.id);const u=getUser(otherId);return u?u.role:'';})();
-
-  return `<div class="chat-shell">${sidebarHTML}
-    <div class="chat-main">
-      <div class="chat-header">
-        ${chatRoomAvatar(room)}
-        <div style="flex:1">
-          <div style="font-size:14px;font-weight:700">${headerName}</div>
-          <div style="font-size:11px;color:var(--text3)">${headerSub}</div>
-        </div>
-        ${room.type==='group'?`<button class="btn btn-ghost btn-xs" onclick="openModal('manageChatGroup',{roomId:'${room.id}'})">⚙ Manage</button>`:''}
-      </div>
-      <div class="chat-messages" id="chat-msgs">
-        ${msgs.length===0?`<div class="chat-empty"><div>No messages yet. Say hello! 👋</div></div>`:''}
-        ${msgsHTML}
-        <div id="chat-msgs-end"></div>
-      </div>
-      <div class="chat-input-area">
-        <textarea class="chat-input" id="chat-inp" placeholder="Type a message…" rows="1"
-          oninput="this.style.height='auto';this.style.height=Math.min(this.scrollHeight,120)+'px'"
-          onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendChatMessage('${room.id}');}"></textarea>
-        <button class="chat-send-btn" onclick="sendChatMessage('${room.id}')">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#0f1117" stroke-width="2.5" stroke-linecap="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
-        </button>
-      </div>
-    </div>
+// ── Drawing ────────────────────────────────────────────
+function chatTextHTML(t){
+  return String(t||'').split(/(https?:\/\/[^\s<>"']+)/).map((p,i)=>i%2?`<a href="${escHtml(p)}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline">${escHtml(p)}</a>`:escHtml(p)).join('');
+}
+function chatDay(ts){
+  const d=new Date(ts),t=new Date(),y=new Date();y.setDate(y.getDate()-1);
+  if(d.toDateString()===t.toDateString())return'Today';
+  if(d.toDateString()===y.toDateString())return'Yesterday';
+  return d.toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'});
+}
+function chatClock(ts){return new Date(ts).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'});}
+function chatWhen(ts){const d=chatDay(ts);return d==='Today'?chatClock(ts):d.replace(/ \d{4}$/,'');}
+function chatItemHTML(r){
+  const all=chatMsgs(r.id),last=all[all.length-1],n=chatUnread(r.id);
+  const who=last&&(last.userId===currentUser.id?'You: ':r.type==='dm'?'':shortName(getUser(last.userId)?.name||last.uname||'')+': ');
+  const u=r.type==='dm'&&getUser(chatOther(r));
+  const sub=last?who+(last.text||'').slice(0,60):u?(getDept(u.deptId)?.name||''):chatMembers(r).length+' people';
+  return`<div class="chat-room-item${curChatRoom===r.id?' active':''}" data-room="${escHtml(r.id)}" onclick="openChatRoom(this.dataset.room)">
+    ${chatRoomAvatar(r)}
+    <div class="chat-room-info"><div class="chat-room-name">${escHtml(chatRoomName(r))}</div><div class="chat-room-preview"${n?' style="color:var(--text);font-weight:600"':''}>${escHtml(sub)}</div></div>
+    <div style="display:flex;flex-direction:column;align-items:flex-end;gap:3px;flex-shrink:0">${last?`<span style="font-size:10px;color:var(--text3)">${chatWhen(last.ts)}</span>`:''}${n?`<span class="chat-unread-badge">${chatCount(n)}</span>`:''}</div>
   </div>`;
 }
-
-// ── New DM modal ───────────────────────────────────────
-function newDMHTML(){
-  const others=USERS.filter(u=>u.id!==currentUser.id);
-  return `${mHdr('New Message')}
-    <div style="font-size:12px;color:var(--text3);margin-bottom:10px">Select a person to message</div>
-    <div style="max-height:320px;overflow-y:auto;display:flex;flex-direction:column;gap:6px">
-      ${others.map(u=>`<div class="card" style="cursor:pointer;display:flex;align-items:center;gap:10px;padding:10px 12px" onclick="startDM('${u.id}');closeModal()">
-        ${getAvatarHTML(u.id,36)}
-        <div><div style="font-size:13px;font-weight:600">${u.name}</div>
-        <div style="font-size:11px;color:var(--text3)">${u.role} · ${getDept(u.deptId)?.name||'No dept'}</div></div>
-      </div>`).join('')}
-    </div>`;
+function chatListHTML(){
+  const lastKey=r=>{const k=Object.keys(CHAT_MESSAGES[r.id]||{}).sort();return k[k.length-1]||'';};
+  const recent=(a,b)=>{const x=lastKey(a),y=lastKey(b);return x===y?chatRoomName(a).localeCompare(chatRoomName(b)):x<y?1:-1;};
+  const q=_chatFind.toLowerCase().trim(),hit=r=>!q||chatRoomName(r).toLowerCase().includes(q);
+  const rooms=chatMyRooms(),dms=rooms.filter(r=>r.type==='dm'),have=new Set(dms.map(r=>r.id));
+  const others=USERS.filter(u=>chatIsStaff(u)&&u.id!==currentUser.id&&!have.has(getChatRoomId(currentUser.id,u.id)))
+    .map(u=>({id:getChatRoomId(currentUser.id,u.id),type:'dm',members:[currentUser.id,u.id]}));
+  const sec=(t,l)=>l.length?`<div class="chat-sec">${t}</div>`+l.map(chatItemHTML).join(''):'';
+  const html=sec('Everyone',rooms.filter(r=>r.type==='all').filter(hit))
+    +sec('Teams & groups',rooms.filter(r=>r.type==='dept'||r.type==='group').sort(recent).filter(hit))
+    +sec('People',[...dms,...others].sort(recent).filter(hit));
+  return html||'<div style="padding:20px;text-align:center;font-size:12px;color:var(--text3)">No match</div>';
+}
+function chatMsgsHTML(r){
+  const id=r.id,q=(_chatQ||'').toLowerCase().trim();
+  if(_chatErr)return`<div class="chat-empty"><div style="max-width:340px;text-align:center">⚠ Messages could not be loaded${_chatErr==='PERMISSION_DENIED'?' because the Firebase rules block them. Ask your admin to check the chat_rooms and chat_messages rules.':'.'}</div></div>`;
+  if(!_chatReady[id])return'<div class="chat-empty"><div>Loading…</div></div>';
+  let list=chatMsgs(id);
+  if(!list.length)return'<div class="chat-empty"><div>No messages yet. Write the first one below.</div></div>';
+  if(q)list=list.filter(m=>((m.text||'')+' '+(getUser(m.userId)?.name||m.uname||'')).toLowerCase().includes(q));
+  const top=_chatLoadingOlder?'<div class="chat-more">Loading older messages…</div>'
+    :q?`<div class="chat-more">${list.length} message${list.length===1?'':'s'} found</div>`
+    :_chatAllLoaded[id]?'<div class="chat-more">Start of this conversation</div>'
+    :'<div class="chat-more"><button class="btn btn-ghost btn-xs" onclick="chatLoadOlder()">↑ Load older messages</button></div>';
+  let day='',prev=null;
+  const seen=r.type==='dm'?chatNode(id)?.reads?.[chatOther(r)]:'';
+  const mineLast=[...list].reverse().find(m=>m.userId===currentUser.id);
+  return top+list.map(m=>{
+    const mine=m.userId===currentUser.id,d=chatDay(m.ts);
+    let h='';if(d!==day){day=d;prev=null;h=`<div class="chat-date-divider">${d}</div>`;}
+    const head=!mine&&r.type!=='dm'&&prev!==m.userId;prev=m.userId;
+    const state=_chatPending[m.key]?' · Sending…':mine&&!q&&m===mineLast&&seen&&seen>=m.key?' · Seen':'';
+    return h+`<div class="chat-msg ${mine?'mine':'theirs'}">${mine?'':getAvatarHTML(m.userId,28)}<div class="chat-msg-col">
+      ${head?`<div class="chat-msg-who">${escHtml(getUser(m.userId)?.name||m.uname||'Former staff')}</div>`:''}
+      <div class="chat-msg-bubble">${chatTextHTML(m.text)}</div>
+      <div class="chat-msg-meta">${chatClock(m.ts)}${state}</div></div></div>`;
+  }).join('');
+}
+function chatPage(){
+  const r=curChatRoom?getChatRoom(curChatRoom):null;
+  const side=`<div class="chat-sidebar">
+    <div class="chat-sidebar-hdr"><span style="font-size:14px;font-weight:700">Messages</span>
+      <button class="btn btn-ghost btn-xs" onclick="openModal('newChatGroup',{})">+ New group</button></div>
+    <div style="padding:8px 10px;border-bottom:1px solid var(--border)"><input class="form-input" id="chat-find" placeholder="Find a person or team…" style="font-size:12px;padding:6px 10px" value="${escHtml(_chatFind)}" oninput="_chatFind=this.value;chatPaint()"/></div>
+    <div class="chat-room-list" id="chat-list">${chatListHTML()}</div></div>`;
+  if(!r)return`<div class="chat-shell">${side}<div class="chat-main"><div class="chat-empty">
+    <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="var(--text3)" stroke-width="1.2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+    <div>Pick Everyone, a team or a person to start</div></div></div></div>`;
+  const other=r.type==='dm'?getUser(chatOther(r)):null,closed=r.type==='dm'&&!chatIsStaff(other);
+  const sub=r.type==='dm'?(closed?'No longer active':getDept(other.deptId)?.name||'One-to-one')
+    :r.type==='all'?'All staff · '+chatMembers(r).length+' people':chatMembers(r).length+' people';
+  return`<div class="chat-shell open">${side}<div class="chat-main">
+    <div class="chat-header">
+      <button class="btn-icon chat-back" onclick="chatCloseRoom()" title="Back">‹</button>
+      ${chatRoomAvatar(r)}
+      <div style="flex:1;min-width:0"><div class="chat-room-name" style="font-size:14px">${escHtml(chatRoomName(r))}</div><div style="font-size:11px;color:var(--text3)">${escHtml(sub)}</div></div>
+      <button class="btn btn-ghost btn-xs" onclick="chatSearchToggle()">${_chatQ===null?'🔍 Search':'✕ Close'}</button>
+      ${r.type==='dm'?'':`<button class="btn btn-ghost btn-xs" data-room="${escHtml(r.id)}" onclick="openModal('manageChatGroup',{roomId:this.dataset.room})">People</button>`}
+    </div>
+    ${_chatQ===null?'':`<div style="padding:8px 12px;border-bottom:1px solid var(--border)"><input class="form-input" id="chat-q" placeholder="Search all messages in this conversation…" style="font-size:12px;padding:6px 10px" value="${escHtml(_chatQ)}" oninput="_chatQ=this.value;_chatStick=true;chatPaint()"/></div>`}
+    <div class="chat-messages" id="chat-msgs">${chatMsgsHTML(r)}</div>
+    ${closed?'<div class="chat-input-area" style="justify-content:center;font-size:12px;color:var(--text3)">This person is no longer active. The history is kept.</div>'
+    :`<div class="chat-input-area">
+      <textarea class="chat-input" id="chat-inp" maxlength="${CHAT_MAX_LEN}" placeholder="Message ${escHtml(r.type==='all'?'everyone':chatRoomName(r))}…" rows="1"
+        oninput="_chatDrafts[curChatRoom]=this.value;chatGrow(this)"
+        onkeydown="if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();sendChatMessage();}">${escHtml(_chatDrafts[r.id]||'')}</textarea>
+      <button class="chat-send-btn" onclick="sendChatMessage()" title="Send"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#0f1117" stroke-width="2.5" stroke-linecap="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></button>
+    </div>`}
+  </div></div>`;
+}
+function chatGrow(el){el.style.height='auto';el.style.height=Math.min(el.scrollHeight,120)+'px';}
+function chatAtEnd(box){return box.scrollHeight-box.scrollTop-box.clientHeight<80;}
+// Redraws only the conversation list, messages and badges, so typing is never interrupted
+function chatPaint(){
+  if(!currentUser||isClientUser())return;
+  updateChatBadge();
+  if(curPage!=='chat')return;
+  const list=document.getElementById('chat-list');if(list)list.innerHTML=chatListHTML();
+  const box=document.getElementById('chat-msgs'),r=curChatRoom&&getChatRoom(curChatRoom);
+  if(!box||!r)return;
+  const stick=_chatStick||chatAtEnd(box),top=box.scrollTop;
+  box.innerHTML=chatMsgsHTML(r);
+  box.scrollTop=stick?box.scrollHeight:top;
+  if(_chatReady[r.id])_chatStick=false;
+}
+// render() rebuilds the whole page; these two put the cursor and scroll position back
+function chatBeforeRender(){
+  if(curPage!=='chat')return null;
+  const a=document.activeElement,box=document.getElementById('chat-msgs'),list=document.getElementById('chat-list');
+  const f=a&&['chat-inp','chat-q','chat-find'].includes(a.id)?{id:a.id,s:a.selectionStart,e:a.selectionEnd}:null;
+  return{f,room:document.querySelector('.chat-room-item.active')?.dataset.room,top:box?box.scrollTop:0,end:box?chatAtEnd(box):true,list:list?list.scrollTop:0};
+}
+function chatAfterRender(st){
+  chatSync();
+  if(curPage!=='chat')return;
+  const box=document.getElementById('chat-msgs'),list=document.getElementById('chat-list'),inp=document.getElementById('chat-inp');
+  if(list&&st)list.scrollTop=st.list;
+  if(box)box.scrollTop=(!st||_chatStick||st.end||st.room!==curChatRoom)?box.scrollHeight:st.top;
+  if(inp&&inp.value)chatGrow(inp);
+  if(st&&st.f&&!modalState){const el=document.getElementById(st.f.id);if(el){el.focus({preventScroll:true});try{el.setSelectionRange(st.f.s,st.f.e);}catch(_){}}}
+  if(curChatRoom)chatMarkRead(curChatRoom);
 }
 
-// ── New Group modal ────────────────────────────────────
+// ── Groups ─────────────────────────────────────────────
 function newChatGroupHTML(){
-  const others=USERS.filter(u=>u.id!==currentUser.id);
-  return `${mHdr('New Group Chat')}
-    <div class="form-row"><label class="form-label">Group Name *</label>
-      <input class="form-input" id="grp-name" placeholder="e.g. GST Team, Audit Q1…"/></div>
-    <div class="form-row"><label class="form-label">Add Members</label>
+  const others=USERS.filter(u=>chatIsStaff(u)&&u.id!==currentUser.id).sort(chatByName);
+  return`${mHdr('New group')}
+    <div style="font-size:12px;color:var(--text3);margin-bottom:10px">Department teams are already in your list. Use a group for any other set of people.</div>
+    <div class="form-row"><label class="form-label">Group name *</label><input class="form-input" id="grp-name" maxlength="60" placeholder="e.g. Statutory Audit Q1"/></div>
+    <div class="form-row"><label class="form-label">Members *</label>
       <div style="max-height:240px;overflow-y:auto;background:var(--bg3);border:1px solid var(--border);border-radius:var(--r);padding:6px">
-        ${others.map(u=>`<label style="display:flex;align-items:center;gap:8px;padding:6px 8px;cursor:pointer;border-radius:var(--r)">
-          <input type="checkbox" class="grp-member-cb" value="${u.id}"/>
-          ${getAvatarHTML(u.id,28)}
-          <span style="font-size:12px">${u.name} <span style="color:var(--text3)">${getDept(u.deptId)?.name||''}</span></span>
-        </label>`).join('')}
-      </div>
-    </div>
-    <button class="btn btn-primary w-full" onclick="(function(){const name=document.getElementById('grp-name').value;const members=[...document.querySelectorAll('.grp-member-cb:checked')].map(el=>el.value);createChatGroup(name,members);closeModal();})()">Create Group</button>`;
+        ${others.map(u=>`<label style="display:flex;align-items:center;gap:8px;padding:6px 8px;cursor:pointer"><input type="checkbox" class="grp-member-cb" value="${escHtml(u.id)}"/>${getAvatarHTML(u.id,28)}<span style="font-size:12px">${escHtml(u.name)} <span style="color:var(--text3)">${escHtml(getDept(u.deptId)?.name||'')}</span></span></label>`).join('')}
+      </div></div>
+    <button class="btn btn-primary w-full" onclick="createChatGroup()">Create group</button>`;
 }
-
-// ── Manage Group modal ─────────────────────────────────
+async function createChatGroup(){
+  const name=(document.getElementById('grp-name')?.value||'').trim();
+  const picked=[...document.querySelectorAll('.grp-member-cb:checked')].map(el=>el.value);
+  if(!name||!picked.length){toast('Enter a group name and pick at least one member');return;}
+  if(_isFile){toast('Messages work on the live TaskHub site, not in a copy opened from a folder');return;}
+  const id='grp_'+uid();
+  try{await fbSetRaw('chat_rooms/'+id,{id,type:'group',name,members:[currentUser.id,...picked],createdAt:Date.now(),createdBy:currentUser.id});}
+  catch(e){toast('Could not create the group: '+(e.code||e.message));return;}
+  openChatRoom(id);toast('Group "'+name+'" created');
+}
 function manageChatGroupHTML({roomId}){
-  const room=getChatRoom(roomId);
-  if(!room) return mHdr('Manage Group')+'<p style="padding:12px">Not found</p>';
-  const members=(room.members||[]).map(m=>getUser(m)).filter(Boolean);
-  const others=USERS.filter(u=>!room.members?.includes(u.id));
-  const canManage=room.createdBy===currentUser.id||currentUser.role==='superadmin';
-  return `${mHdr('Manage: '+room.name)}
-    <div class="form-row"><label class="form-label">Members (${members.length})</label>
-      <div style="display:flex;flex-direction:column;gap:5px">
-        ${members.map(u=>`<div style="display:flex;align-items:center;gap:8px;padding:5px 0">
-          ${getAvatarHTML(u.id,28)}
-          <span style="font-size:12px;flex:1">${u.name}</span>
-          ${canManage&&u.id!==currentUser.id?`<button class="btn btn-danger btn-xs" onclick="removeFromGroup('${roomId}','${u.id}')">Remove</button>`:''}
-        </div>`).join('')}
-      </div>
-    </div>
-    ${canManage&&others.length>0?`<div class="form-row"><label class="form-label">Add Members</label>
-      <select class="form-select" id="grp-add-member"><option value="">Select…</option>
-        ${others.map(u=>`<option value="${u.id}">${u.name}</option>`).join('')}
-      </select>
-      <button class="btn btn-ghost btn-sm" style="margin-top:5px" onclick="addToGroup('${roomId}',document.getElementById('grp-add-member').value)">Add Member</button>
-    </div>`:''}
-    ${canManage?`<button class="btn btn-danger w-full" onclick="if(confirm('Delete this group?'))deleteChatGroup('${roomId}')">Delete Group</button>`:''}`;
+  const r=getChatRoom(roomId);if(!r)return mHdr('People')+'<p style="padding:12px">Not found</p>';
+  const members=chatMembers(r).sort(chatByName),isGroup=r.type==='group';
+  const can=isGroup&&(r.createdBy===currentUser.id||currentUser.role==='superadmin');
+  const others=can?USERS.filter(u=>chatIsStaff(u)&&!r.members.includes(u.id)).sort(chatByName):[];
+  return`<div data-room="${escHtml(roomId)}" id="grp-manage">${mHdr(escHtml(chatRoomName(r)))}
+    ${isGroup?'':`<div style="font-size:12px;color:var(--text3);margin-bottom:8px">${r.type==='all'?'Every active staff member is here automatically.':'Everyone in this department, plus admins. It follows the department set on each staff member.'}</div>`}
+    <div class="form-row"><label class="form-label">People (${members.length})</label><div style="max-height:300px;overflow-y:auto">
+      ${members.map(u=>`<div style="display:flex;align-items:center;gap:8px;padding:5px 0">${getAvatarHTML(u.id,28)}<span style="font-size:12px;flex:1">${escHtml(u.name)}</span>${can&&u.id!==currentUser.id?`<button class="btn btn-danger btn-xs" data-uid="${escHtml(u.id)}" onclick="chatSetMember(this.dataset.uid,false)">Remove</button>`:''}</div>`).join('')}
+    </div></div>
+    ${others.length?`<div class="form-row"><label class="form-label">Add a member</label><select class="form-select" onchange="if(this.value)chatSetMember(this.value,true)"><option value="">Select…</option>${others.map(u=>`<option value="${escHtml(u.id)}">${escHtml(u.name)}</option>`).join('')}</select></div>`:''}
+    ${can?`<button class="btn btn-danger w-full" onclick="deleteChatGroup()">Delete group</button>`:''}</div>`;
 }
-
-async function addToGroup(roomId,userId){
-  if(!userId)return;
-  const room=getChatRoom(roomId);
-  if(!room)return;
-  const members=[...new Set([...(room.members||[]),userId])];
-  await fbUpd('chat_rooms/'+roomId,{members});
-  toast('Member added');closeModal();
+async function chatSetMember(userId,add){
+  const id=document.getElementById('grp-manage')?.dataset.room,r=id&&getChatRoom(id);if(!r||r.type!=='group')return;
+  const members=add?[...new Set([...r.members,userId])]:r.members.filter(m=>m!==userId);
+  try{await fbUpdRaw('chat_rooms/'+id,{members});toast(add?'Member added':'Member removed');render();}
+  catch(e){toast('Could not update the group: '+(e.code||e.message));}
 }
-async function removeFromGroup(roomId,userId){
-  const room=getChatRoom(roomId);
-  if(!room)return;
-  const members=(room.members||[]).filter(m=>m!==userId);
-  await fbUpd('chat_rooms/'+roomId,{members});
-  toast('Member removed');closeModal();
-}
-async function deleteChatGroup(roomId){
-  await fbDel('chat_rooms/'+roomId);
-  await fbDel('chat_messages/'+roomId);
-  if(curChatRoom===roomId) curChatRoom=null;
-  closeModal();toast('Group deleted');
+async function deleteChatGroup(){
+  const id=document.getElementById('grp-manage')?.dataset.room,r=id&&getChatRoom(id);if(!r||r.type!=='group')return;
+  if(!confirm('Delete "'+r.name+'" and all its messages for everyone? This cannot be undone.'))return;
+  try{await db.ref().update({['chat_messages/'+id]:null,['chat_rooms/'+id]:null});if(curChatRoom===id)curChatRoom=null;closeModal();toast('Group deleted');}
+  catch(e){toast('Could not delete the group: '+(e.code||e.message));}
 }
 
 
@@ -7049,6 +7100,7 @@ function render(){
   const app=document.getElementById('app');
   if(!currentUser){renderLogin();return}
   const _fs=LS.get('userFontSize',14);if(_fs!==14)applyFontSize(_fs);
+  const _cs=chatBeforeRender();
   try {
     let _tb='',_sn='',_pg='',_mo='';
     if(!isClientUser()){
@@ -7059,13 +7111,14 @@ function render(){
     try{_mo=modalState?modalHTML():'';}catch(e){console.error('modalHTML threw:',e);_mo='<div style="position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:#fff;color:red;padding:2rem;border-radius:8px;z-index:999;max-width:80vw;word-break:break-all">Modal error: '+e.message+'</div>';modalState=null;}
     const _sp=searchPortalOpen?searchPortalHTML():'';
     const _bb=bulkMode&&selectedTasks.size>0?bulkBarHTML():'';
-    const _fab=(!isClientUser())&&currentUser&&curPage!=='settings'?'<div class="fab-wrap"><button class="fab-hint" onclick="openModal(\'newReminder\',{})">🔔 Add Reminder</button><button class="fab" id="fab-new-task" title="New Task (N)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button></div>':'';
+    const _fab=(!isClientUser())&&currentUser&&curPage!=='settings'&&curPage!=='chat'?'<div class="fab-wrap"><button class="fab-hint" onclick="openModal(\'newReminder\',{})">🔔 Add Reminder</button><button class="fab" id="fab-new-task" title="New Task (N)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button></div>':'';
     if(isClientUser()){
       app.innerHTML=_pg+_mo;
     } else {
-      app.innerHTML=_tb+'<div class="app-shell">'+_sn+(mobileNavOpen?'<div class="mobile-nav-overlay" onclick="mobileNavOpen=false;render()"></div>':'')+'<div class="main-area animate-in'+(navCollapsed?' nav-collapsed':'')+'">'+_pg+'</div></div>'+_bb+_fab+_sp+_mo;
+      app.innerHTML=_tb+'<div class="app-shell">'+_sn+(mobileNavOpen?'<div class="mobile-nav-overlay" onclick="mobileNavOpen=false;render()"></div>':'')+'<div class="main-area'+(curPage==='chat'?'':' animate-in')+(navCollapsed?' nav-collapsed':'')+'">'+_pg+'</div></div>'+_bb+_fab+_sp+_mo;
     }
     bindAll();
+    chatAfterRender(_cs);
   } catch(e) {
     console.error('[TaskHub render error]', e);
     // Show error banner but keep app functional
@@ -7259,6 +7312,7 @@ async function attemptPinLogin(){ await doEmailLogin(); }
 function doLogout(){
   if(currentUser)auditWrite({grp:'session',act:'Logged out',col:'users',rid:currentUser.id,title:currentUser.name,msg:''});
   if(typeof auditDetach==='function')auditDetach();
+  chatReset();
   if(activeTimer)stopTimer();
   // Detach timer listener for this user
   if(currentUser?.id) db.ref('active_timers/'+currentUser.id).off('value');
@@ -7282,7 +7336,7 @@ function topBarHTML(){
   const pendingApprovals=(currentUser.role!=='employee')?TASKS.filter(t=>t.approvalStatus==='pending'&&(currentUser.role==='superadmin'||t.deptId===currentUser.deptId)).length:0;
   const activeFirm=getActiveFirm();
   return`<div class="top-bar">
-    <button class="mobile-menu-btn" onclick="mobileNavOpen=!mobileNavOpen;render()" title="Menu"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button>
+    <button class="mobile-menu-btn" style="position:relative" onclick="mobileNavOpen=!mobileNavOpen;render()" title="Menu">${chatBadgeHTML('','position:absolute;top:-4px;right:-6px;background:var(--red);color:#fff;border-radius:99px;font-size:9px;font-weight:700;padding:1px 4px;min-width:16px;text-align:center')}<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button>
     <div class="logo">${activeFirm?.logo_url
       ? `<img src="${activeFirm.logo_url}" style="height:32px;width:auto;max-width:120px;object-fit:contain" onerror="this.style.display='none'"/>`
       : `<span style="font-weight:700;font-size:15px;letter-spacing:-.3px">${activeFirm?.name||'TaskHub'}</span><span style="font-size:9px;background:var(--accent);color:#fff;padding:1px 5px;border-radius:3px;margin-left:6px;font-weight:700">v10</span>`
@@ -7313,6 +7367,12 @@ function topBarHTML(){
         ${dueBadge(r.dueDate)}
       </div>`).join('')}</div>`:searchOpen&&searchQuery.length>1?`<div class="search-results"><div style="padding:12px;font-size:12px;color:var(--text3);text-align:center">No results</div></div>`:''}
     </div>
+    <div class="top-chat" style="position:relative;flex-shrink:0" onclick="navigate('chat')">
+    <button style="background:none;border:none;cursor:pointer;padding:6px;color:var(--text2);display:flex;align-items:center" title="Messages">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+    </button>
+    ${chatBadgeHTML('','position:absolute;top:2px;right:2px;background:var(--red);color:#fff;border-radius:99px;font-size:9px;font-weight:700;padding:1px 4px;min-width:16px;text-align:center')}
+  </div>
     <div style="position:relative;flex-shrink:0" onclick="openModal('notifCentre',{})">
     <button style="background:none;border:none;cursor:pointer;padding:6px;color:var(--text2);display:flex;align-items:center" title="Notifications">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
@@ -7342,6 +7402,7 @@ function sideNavHTML(){
     {id:'dashboard',label:'Dashboard',icon:'<polyline points="3 9 12 2 21 9"/><polyline points="9 22 9 12 15 12 15 22"/><rect x="3" y="9" width="18" height="13"/>'},
     {id:'tasks',label:'Tasks',icon:'<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>'},
     {id:'myday',label:'My Day',icon:'<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>'},
+    {id:'chat',label:'Messages',icon:'<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'},
     {id:'drill',label:'Explorer',icon:'<circle cx="12" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="19" r="2"/><line x1="12" y1="7" x2="5" y2="17"/><line x1="12" y1="7" x2="19" y2="17"/>'},
 
 
@@ -7351,7 +7412,6 @@ function sideNavHTML(){
     {id:'reports',label:'Reports',icon:'<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>'},
     {id:'leaves',label:'Leaves',badge:pendingLeaves,icon:'<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>'},
 
-    {id:'chat',label:'Messages',show:false,badge:totalUnreadCount()||0,icon:'<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>'},
     {id:'calendar',label:'Calendar',icon:'<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',color:'var(--teal)'},
     
     {id:'summary',label:'Daily Summary',icon:'<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="3" y1="14" x2="21" y2="14"/>'},
@@ -7367,7 +7427,7 @@ function sideNavHTML(){
   const nc=navCollapsed;
   const items=navPages.filter(function(p){return p.show!==false}).map(function(p){
     const cls='nav-item'+(curPage===p.id?' active':'');
-    const badge=p.badge?'<span class="nav-badge">'+p.badge+'</span>':'';
+    const badge=p.id==='chat'?chatBadgeHTML('nav-badge','background:var(--red);color:#fff!important'):p.badge?'<span class="nav-badge">'+p.badge+'</span>':'';
     const approval=p.id==='tasks'&&pendingApprovals?'<span class="nav-badge" style="background:var(--amber)">'+pendingApprovals+'</span>':'';
     if(p.id==='tasks'){
       // Tasks item with dept hover panel
@@ -11025,7 +11085,7 @@ function modalHTML(){
     markInvoicePaid:()=>markInvoicePaidHTML(data),
     whatsNew:()=>whatsNewHTML(),
     mergeClients:()=>mergeClientsHTML(),
-    newDM:()=>newDMHTML(),newChatGroup:()=>newChatGroupHTML(),manageChatGroup:()=>manageChatGroupHTML(data),
+    newChatGroup:()=>newChatGroupHTML(),manageChatGroup:()=>manageChatGroupHTML(data),
     batchLog:()=>batchLogHTML(data),
     aiConfig:()=>aiConfigHTML(),
   };

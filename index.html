@@ -1671,7 +1671,7 @@ async function pushFlush(){
 function pushCardHTML(){
   if(!pushIsStaff()||!pushSupported()||Notification.permission!=='default'||LS.get('pushCardHidden',false))return'';
   return`<div class="card" id="push-card" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:16px">
-    <div style="flex:1;min-width:200px"><div style="font-weight:600">Get task alerts on this device</div><div style="font-size:12px;color:var(--text3)">New and overdue tasks, even when TaskHub is closed.</div></div>
+    <div style="flex:1;min-width:200px"><div style="font-weight:600">Get alerts on this device</div><div style="font-size:12px;color:var(--text3)">Messages, new tasks and overdue tasks, even when TaskHub is closed.</div></div>
     <button class="btn btn-primary btn-sm" onclick="pushTurnOn()">Turn on</button>
     <button class="btn btn-ghost btn-sm" onclick="LS.set('pushCardHidden',true);render()">Not now</button>
   </div>`;
@@ -1681,16 +1681,19 @@ function pushSettingHTML(){
   const on=_pushState==='on',can=pushSupported();
   const note=!can?(/iPhone|iPad/.test(navigator.userAgent)?'On iPhone, open rbshah.co.in/app in Safari, tap Share, then Add to Home Screen, and turn this on in the installed app.':'Open TaskHub from rbshah.co.in/app to use this.')
     :Notification.permission==='denied'?'Blocked. Allow notifications for rbshah.co.in in your browser or phone settings.'
-    :'New and overdue tasks, even when TaskHub is closed.';
+    :'Messages, new tasks and overdue tasks, even when TaskHub is closed.';
   return`<div class="sett-item" style="cursor:default"><div class="sett-icon" style="background:var(--accent-bg);font-size:18px">🔔</div><div style="flex:1"><div style="font-size:13px;font-weight:500">Notifications on this device</div><div style="font-size:11px;color:var(--text3)">${note}</div></div>${can&&Notification.permission!=='denied'?`<button class="btn btn-sm ${on?'btn-ghost':'btn-primary'}" onclick="${on?'pushTurnOff()':'pushTurnOn()'}">${on?'Turn off':'Turn on'}</button>`:''}</div>`;
 }
 // Tapping an alert opens its task: ?task=<id> when TaskHub was closed, a message when it was open.
 let _pushOpenTask=new URLSearchParams(location.search).get('task')||'';
 function pushOpenPending(){
   if(!_pushOpenTask||!currentUser||!loaded.tasks)return;
-  const id=_pushOpenTask;_pushOpenTask='';
+  const id=_pushOpenTask,room=id.startsWith('chat-')?id.slice(5):'';
+  if(room&&(!chatLoaded||!loaded.users||!loaded.depts))return; // chatStart() calls this again once chats are in
+  _pushOpenTask='';
   history.replaceState(null,'',location.pathname+(loginAs()?'?as='+loginAs():''));
-  if(TASKS.some(t=>t.id===id)) openModal('taskDetail',{id});
+  if(room) openChatRoom(room);
+  else if(TASKS.some(t=>t.id===id)) openModal('taskDetail',{id});
 }
 if('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message',e=>{
   if(e.data&&e.data.openTask){_pushOpenTask=String(e.data.openTask);pushOpenPending();}
@@ -2255,6 +2258,7 @@ function chatMarkRead(id){
   if(!id||!currentUser||_isFile||!chatViewing(id)||!chatUnread(id))return;
   const all=chatMsgs(id),last=all[all.length-1].key;
   db.ref('chat_rooms/'+id+'/reads/'+currentUser.id).set(last).catch(()=>{});
+  chatClearAlerts(id);
 }
 window.addEventListener('focus',()=>{if(currentUser&&curChatRoom)chatMarkRead(curChatRoom);});
 document.addEventListener('visibilitychange',()=>{if(currentUser&&curChatRoom)chatMarkRead(curChatRoom);});
@@ -2267,7 +2271,7 @@ function chatStart(){
     const v=s.val()||{};
     CHAT_ROOMS=Object.keys(v).map(k=>({...v[k],id:k}));
     chatLoaded=true;_chatErr='';
-    chatSync();chatPaint();
+    chatSync();chatPaint();pushOpenPending();
   },e=>{if(currentUser)_chatErr=e.code;chatPaint();});
 }
 // Keeps one live query per conversation; also run after every render so staff and department changes are picked up
@@ -2297,6 +2301,7 @@ function chatDetach(id){
 }
 // On login and logout, so nothing carries over to the next person on this computer
 function chatReset(){
+  if(_chatPhoneT)chatPhoneFlush();
   try{db.ref('chat_rooms').off();}catch(_){}
   Object.keys(_chatRefs).forEach(chatDetach);
   CHAT_ROOMS=[];CHAT_MESSAGES={};_chatPending={};_chatDrafts={};_chatFind='';_chatQ=null;_chatErr='';curChatRoom=null;chatLoaded=false;
@@ -2307,7 +2312,7 @@ function chatAlert(id,msg,n){
   const title='💬 '+(r.type==='dm'?who:who+' · '+chatRoomName(r));
   const text=(n>1?'('+n+' new) ':'')+(msg.text||'');
   if(document.visibilityState==='visible'&&document.hasFocus()){toast(title+': '+text.slice(0,80),4000);return;}
-  if(!('Notification' in window)||Notification.permission!=='granted')return;
+  if(_pushState==='on'||!('Notification' in window)||Notification.permission!=='granted')return; // device alerts already cover it
   try{const x=new Notification(title,{body:text.slice(0,120),icon:'/favicon.ico',tag:'chat_'+id});x.onclick=()=>{window.focus();x.close();openChatRoom(id);};}catch(_){}
 }
 
@@ -2338,13 +2343,44 @@ async function sendChatMessage(){
   _chatPending[key]=true;_chatStick=true;
   try{await db.ref().update(up);}
   catch(e){
+    _chatPending[key]='failed';
     if(CHAT_MESSAGES[id])delete CHAT_MESSAGES[id][key];
     // Give the text back rather than lose it
     const now=curChatRoom===id&&document.getElementById('chat-inp');
     if(!_chatDrafts[id]){_chatDrafts[id]=text;if(now)now.value=text;}
     toast('Message not sent: '+(e.code==='PERMISSION_DENIED'?'blocked by the Firebase rules':e.message),5000);
   }
+  if(_chatPending[key]==='failed'){delete _chatPending[key];chatPaint();return;}
   delete _chatPending[key];chatPaint();
+  chatPhone(r,key,text);
+}
+// Phone alerts. A short wait lets people who are already reading the chat be left out, and joins quick
+// messages into one alert. Leaving the page sends whatever is waiting straight away.
+let _chatPhoneQ={},_chatPhoneT=null;
+function chatPhone(r,key,text){
+  const q=_chatPhoneQ[r.id]=_chatPhoneQ[r.id]||{r,n:0};
+  q.key=key;q.text=text;q.n++;
+  if(!_chatPhoneT)_chatPhoneT=setTimeout(chatPhoneFlush,4000);
+}
+async function chatPhoneFlush(){
+  clearTimeout(_chatPhoneT);_chatPhoneT=null;
+  const queue=Object.values(_chatPhoneQ);_chatPhoneQ={};
+  if(!pushIsStaff())return;
+  const items=queue.flatMap(({r,key,text,n})=>{
+    const reads=chatNode(r.id)?.reads||{};
+    const title='💬 '+currentUser.name+(r.type==='dm'?'':' · '+chatRoomName(r));
+    return chatMembers(r).filter(u=>u.id!==currentUser.id&&!(reads[u.id]>=key))
+      .map(u=>({to:u.id,title,body:(n>1?'('+n+' new) ':'')+text.slice(0,200),taskId:'chat-'+r.id}));
+  });
+  for(let i=0;i<items.length;i+=10){
+    try{await pushCall('send',{items:items.slice(i,i+10)});}catch(e){console.warn('[push] chat',e);return;}
+  }
+}
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&_chatPhoneT)chatPhoneFlush();});
+// A chat that has been read needs no alert left on this device
+async function chatClearAlerts(id){
+  if(!pushSupported())return;
+  try{const reg=await navigator.serviceWorker.getRegistration('/app/');(await reg?.getNotifications({tag:'chat-'+id})||[]).forEach(n=>n.close());}catch(_){}
 }
 // all=true brings in the whole history (used by search)
 async function chatLoadOlder(all){

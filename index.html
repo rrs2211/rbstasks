@@ -1102,6 +1102,7 @@ function checkLoaded(){
     syncStatus='ok';
     checkRecurringTasks();
     setTimeout(runNotificationJobs,4000);
+    setTimeout(pushOpenPending,300);
     // Security: make sensitive arrays non-enumerable in window scope
     // This prevents window.TASKS etc. from appearing in console autocomplete
     // Security: clear seed data and make sensitive vars non-enumerable
@@ -1578,12 +1579,126 @@ let _desktopNotifPermission='default';
 async function requestDesktopNotifPermission(){
   if(!('Notification' in window))return;
   _desktopNotifPermission=await Notification.requestPermission();
+  if(_desktopNotifPermission==='granted') pushResume();
 }
 function showDesktopNotif(title,body,taskId){
   if(!('Notification' in window)||Notification.permission!=='granted')return;
-  const n=new Notification(title,{body,icon:'/favicon.ico',tag:taskId||'taskhub'});
+  let n;
+  try{ n=new Notification(title,{body,icon:'/favicon.ico',tag:taskId||'taskhub'}); }
+  catch(_){ return; } // Android has no notifications from a page; its phone alerts come through pushPhone below
   if(taskId) n.onclick=()=>{window.focus();openModal('taskDetail',{id:taskId});};
 }
+
+// ═══════════════════════════════════════
+//  FEATURE: PHONE NOTIFICATIONS (One RB Shah app)
+// ═══════════════════════════════════════
+// New and overdue tasks also go to each staff member's phone or computer, even with TaskHub closed.
+// The sending is done by rbshah.co.in (worker/push.js in the rbs2.0 repository), which checks the sender's
+// sign-in. The device shows them through the app's own /app/sw.js, so it works only on rbshah.co.in.
+const PUSH_TYPES={task_assigned:'📋 {n} new tasks for you',task_created:'🆕 {n} new tasks added',task_overdue:'⚠ {n} tasks are overdue'};
+const PUSH_LOCAL=/^localhost$/.test(location.hostname);
+const PUSH_API=(PUSH_LOCAL?'':'https://rbshah.co.in')+'/api/push/';
+let _pushState='',_pushQueue=[],_pushTimer=null; // state: '' unknown, 'on', 'off'
+function pushSupported(){return (PUSH_LOCAL||location.hostname==='rbshah.co.in')&&'serviceWorker' in navigator&&'PushManager' in window&&'Notification' in window;}
+function pushIsStaff(){return !!currentUser&&currentUser.role!=='client';}
+async function pushCall(action,data){
+  const token=await auth.currentUser.getIdToken();
+  const res=await fetch(PUSH_API+action,{method:'POST',keepalive:true,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({...data,userId:currentUser.id})});
+  if(!res.ok) throw new Error((await res.json().catch(()=>({}))).error||'Could not reach the notification service');
+  return res.json();
+}
+async function pushRegistration(){
+  const reg=await navigator.serviceWorker.register('/app/sw.js',{scope:'/app/'});
+  if(!reg.active) await new Promise(ok=>{const w=reg.installing||reg.waiting;w.addEventListener('statechange',()=>{if(w.state==='activated')ok();});if(w.state==='activated')ok();});
+  return reg;
+}
+// Must be called from a tap: iPhones only show the permission question then.
+async function pushTurnOn(){
+  try{
+    const ok=await Notification.requestPermission();
+    if(ok!=='granted'){toast('Notifications are blocked. Allow them for this app in your phone or browser settings.');return;}
+    await pushSubscribe();
+    LS.set('pushOff',false);
+    toast('✓ Notifications are on for this device');
+  }catch(e){toast('Could not turn on notifications: '+e.message);}
+  render();
+}
+async function pushSubscribe(){
+  const reg=await pushRegistration();
+  let sub=await reg.pushManager.getSubscription();
+  if(!sub){
+    const {key}=await (await fetch(PUSH_API+'key')).json();
+    const raw=Uint8Array.from(atob(key.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+    sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:raw});
+  }
+  await pushCall('subscribe',{subscription:sub.toJSON()});
+  _pushState='on';
+}
+async function pushTurnOff(){
+  try{ await pushForget(); LS.set('pushOff',true); toast('Notifications are off for this device'); }
+  catch(e){ toast('Could not turn off notifications: '+e.message); }
+  render();
+}
+// Also runs on logout, so the next person on this device doesn't get this person's alerts.
+async function pushForget(){
+  _pushState='off';
+  if(!pushSupported())return;
+  const reg=await navigator.serviceWorker.getRegistration('/app/');
+  const sub=reg&&await reg.pushManager.getSubscription();
+  if(!sub)return;
+  await sub.unsubscribe();
+  await fetch(PUSH_API+'unsubscribe',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},body:JSON.stringify({endpoint:sub.endpoint})});
+}
+// Keeps this device signed up for whoever is signed in, once the person has allowed notifications.
+async function pushResume(){
+  if(!pushIsStaff()||!pushSupported()||Notification.permission!=='granted'||LS.get('pushOff',false)||_pushState==='on')return;
+  try{ await pushSubscribe(); if(curPage==='settings'||curPage==='home')rerender(); }catch(e){console.warn('[push]',e);}
+}
+function pushPhone(userId,type,title,body,taskId){
+  if(!PUSH_TYPES[type]||!pushIsStaff())return;
+  if(userId===currentUser.id&&type!=='task_overdue')return; // no alert for what you just did yourself
+  _pushQueue.push({to:userId,type,title,body:body||'',taskId:taskId||''});
+  clearTimeout(_pushTimer);_pushTimer=setTimeout(pushFlush,1000);
+}
+// Several of one kind for one person (a bulk assignment, the morning's overdue list) become one alert.
+function pushGroup(queue){
+  const groups={};
+  queue.forEach(i=>{const k=i.to+'|'+i.type;(groups[k]=groups[k]||[]).push(i);});
+  return Object.values(groups).flatMap(g=>g.length<3?g:[{to:g[0].to,title:PUSH_TYPES[g[0].type].replace('{n}',g.length),body:g.slice(0,3).map(i=>i.title.replace(/^[^:]*: /,'')).join(', ')+(g.length>3?' and '+(g.length-3)+' more':'')}]);
+}
+async function pushFlush(){
+  const items=pushGroup(_pushQueue).map(({to,title,body,taskId})=>({to,title,body,taskId}));_pushQueue=[];
+  for(let i=0;i<items.length;i+=10){
+    try{ await pushCall('send',{items:items.slice(i,i+10)}); }catch(e){console.warn('[push]',e);return;}
+  }
+}
+function pushCardHTML(){
+  if(!pushIsStaff()||!pushSupported()||Notification.permission!=='default'||LS.get('pushCardHidden',false))return'';
+  return`<div class="card" id="push-card" style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:16px">
+    <div style="flex:1;min-width:200px"><div style="font-weight:600">Get task alerts on this device</div><div style="font-size:12px;color:var(--text3)">New and overdue tasks, even when TaskHub is closed.</div></div>
+    <button class="btn btn-primary btn-sm" onclick="pushTurnOn()">Turn on</button>
+    <button class="btn btn-ghost btn-sm" onclick="LS.set('pushCardHidden',true);render()">Not now</button>
+  </div>`;
+}
+function pushSettingHTML(){
+  if(!pushIsStaff())return'';
+  const on=_pushState==='on',can=pushSupported();
+  const note=!can?(/iPhone|iPad/.test(navigator.userAgent)?'On iPhone, open rbshah.co.in/app in Safari, tap Share, then Add to Home Screen, and turn this on in the installed app.':'Open TaskHub from rbshah.co.in/app to use this.')
+    :Notification.permission==='denied'?'Blocked. Allow notifications for rbshah.co.in in your browser or phone settings.'
+    :'New and overdue tasks, even when TaskHub is closed.';
+  return`<div class="sett-item" style="cursor:default"><div class="sett-icon" style="background:var(--accent-bg);font-size:18px">🔔</div><div style="flex:1"><div style="font-size:13px;font-weight:500">Notifications on this device</div><div style="font-size:11px;color:var(--text3)">${note}</div></div>${can&&Notification.permission!=='denied'?`<button class="btn btn-sm ${on?'btn-ghost':'btn-primary'}" onclick="${on?'pushTurnOff()':'pushTurnOn()'}">${on?'Turn off':'Turn on'}</button>`:''}</div>`;
+}
+// Tapping an alert opens its task: ?task=<id> when TaskHub was closed, a message when it was open.
+let _pushOpenTask=new URLSearchParams(location.search).get('task')||'';
+function pushOpenPending(){
+  if(!_pushOpenTask||!currentUser||!loaded.tasks)return;
+  const id=_pushOpenTask;_pushOpenTask='';
+  history.replaceState(null,'',location.pathname+(loginAs()?'?as='+loginAs():''));
+  if(TASKS.some(t=>t.id===id)) openModal('taskDetail',{id});
+}
+if('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message',e=>{
+  if(e.data&&e.data.openTask){_pushOpenTask=String(e.data.openTask);pushOpenPending();}
+});
 
 // ═══════════════════════════════════════
 //  FEATURE: PROFILE PHOTO HELPERS
@@ -2584,6 +2699,7 @@ function homePage(){
         <div class="page-sub">${new Date().toLocaleDateString('en-IN',{weekday:'long',day:'numeric',month:'long',year:'numeric'})}</div>
       </div>
     </div>
+    ${pushCardHTML()}
     <div class="g3 mb-16">
       <div class="stat-card" onclick="navigate('tasks')" style="cursor:pointer">
         <div class="sc-label">Active Tasks</div>
@@ -6515,6 +6631,7 @@ const APP_WHATS_NEW=[
   {icon:'🗑',title:'DSC Module Removed','desc':'The DSC module has been removed and will be rebuilt with improvements in a future update.'},
 ];
 function showWhatsNewIfNeeded(){
+  if(modalState)return; // a task opened from an alert comes first
   const key='taskhub_seen_v_'+APP_WHATS_NEW_VERSION+(currentUser?.id||'');
   try{if(localStorage.getItem(key))return;}catch(e){}
   openModal('whatsNew',{});
@@ -7145,6 +7262,7 @@ function doLogout(){
   if(activeTimer)stopTimer();
   // Detach timer listener for this user
   if(currentUser?.id) db.ref('active_timers/'+currentUser.id).off('value');
+  pushForget().catch(function(){});
   fbAuthSignOut();
   currentUser=null;LS.set('currentUser',null);
   loginEmail='';loginPassword='';loginError='';loginLoading=false;
@@ -10452,6 +10570,7 @@ function pushNotif(userId, type, title, body, taskId){
   fbSet('notifications/'+id, notif);
   // Desktop notification for current user
   if(userId===currentUser?.id) showDesktopNotif(title,body||'',taskId);
+  pushPhone(userId,type,title,body,taskId);
 }
 
 // ─── Role-based task notifications ──────────────────────────────────────
@@ -10485,7 +10604,11 @@ function runNotificationJobs(){
   _notifJobsRan=true;
   try{checkOverdueNotifs();}catch(e){console.warn('[notif] overdue',e);}
   try{sendDailySummary();}catch(e){console.warn('[notif] summary',e);}
+  pushResume();
 }
+// A window left open overnight checks again on the new day.
+let _notifJobsDay=today();
+setInterval(function(){if(today()!==_notifJobsDay){_notifJobsDay=today();_notifJobsRan=false;runNotificationJobs();}},600000);
 function checkOverdueNotifs(){
   const td=today();
   const cutoff=new Date(Date.now()-3*86400000).toISOString().slice(0,10);
@@ -10839,6 +10962,7 @@ function settingsPage(){
   <div style="display:flex;gap:6px;margin-bottom:14px">
     ${[11,12,13,14,15,16,18,20].map(sz=>`<button class="btn btn-sm${fontSize===sz?' btn-primary':' btn-ghost'}" onclick="setFontSize(${sz})" style="padding:3px 7px;min-width:32px">${sz}</button>`).join('')}
   </div>
+  ${pushSettingHTML()}
   <div class="sett-item" onclick="openModal('changePin',{})"><div class="sett-icon" style="background:var(--blue-bg)"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--blue)" stroke-width="2" stroke-linecap="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div><div style="flex:1"><div style="font-size:13px;font-weight:500">Change My PIN</div><div style="font-size:11px;color:var(--text3)">Update your 4-digit login PIN</div></div><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--text3)" stroke-width="2" stroke-linecap="round"><polyline points="9 18 15 12 9 6"/></svg></div>
   <div class="section-label">Sync Status</div>
   <div class="card mb-16"><div class="flex-between"><div><div style="font-size:13px;font-weight:500">Firebase</div><div style="font-size:11px;color:var(--text3)">Real-time sync across all devices</div></div><div style="display:flex;align-items:center;gap:6px"><div class="sync-dot ${syncStatus}"></div><span style="font-size:11px;color:var(--text3)">${syncStatus==='ok'?'Connected':syncStatus==='syncing'?'Syncing…':'Error'}</span></div></div></div>

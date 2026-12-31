@@ -1681,7 +1681,8 @@ function pushCardHTML(){
   </div>`;
 }
 function pushSettingHTML(){
-  if(!pushIsStaff())return'';
+  // The iPhone app can't receive these alerts yet, so it doesn't show the switch.
+  if(!pushIsStaff()||/OneRBShahApp/.test(navigator.userAgent))return'';
   const on=_pushState==='on',can=pushSupported();
   const note=!can?(/iPhone|iPad/.test(navigator.userAgent)?'On iPhone, open rbshah.co.in/app in Safari, tap Share, then Add to Home Screen, and turn this on in the installed app.':'Open TaskHub from rbshah.co.in/app to use this.')
     :Notification.permission==='denied'?'Blocked. Allow notifications for rbshah.co.in in your browser or phone settings.'
